@@ -5,7 +5,7 @@ google-cloud-bigquery==3.41.0
 google-cloud-bigquery-storage==2.40.0
 pyarrow==25.0.1
 google-cloud-storage==2.19.0
-requests==2.32.4
+requests==2.33.0
 scipy==1.16.2
 
 flake8==7.3.0
