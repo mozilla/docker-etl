@@ -142,7 +142,7 @@ class WebcompatParserState(Enum):
 
 class WebBugsRepo(SourceRepo[WebBugsRow]):
     repo = "webcompat/web-bugs"
-    private_milestone = 8
+    private_milestone: Optional[int] = 8
 
     def skip_from_file(self, issue: github.GitHubIssue) -> bool:
         # Milestone 8 is invalid issues, private issues have both this milestone
@@ -418,6 +418,14 @@ class WebBugsRepo(SourceRepo[WebBugsRow]):
         flush_parsed_lines()
 
         return data
+
+
+class WebBugsPrivateRepo(WebBugsRepo):
+    repo = "webcompat/web-bugs-private"
+    private_milestone = None
+
+    def skip_from_file(self, issue: github.GitHubIssue) -> bool:
+        return False
 
 
 class SourceState(BaseModel):
@@ -746,10 +754,14 @@ class WebBugsJob(EtlJob):
     def main(self, context: Context) -> bool:
         gh_client = github.GitHub(context.args.github_token)
 
+        web_bugs = context.project["web_bugs"]
         return run(
             context.project,
             context.bq_client,
-            [WebBugsRepo(gh_client, context.project["web_bugs"]["web_bugs"].table())],
+            [
+                WebBugsRepo(gh_client, web_bugs["web_bugs"].table()),
+                WebBugsPrivateRepo(gh_client, web_bugs["web_bugs_private"].table()),
+            ],
             backfill=context.args.web_bugs_backfill,
             backfill_files=parse_backfill_paths(context.args.web_bugs_backfill_file)
             if context.args.web_bugs_backfill_file
