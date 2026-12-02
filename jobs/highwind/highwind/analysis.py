@@ -99,12 +99,18 @@ def run_daily_job(
             return []
 
         configs = load_metric_hub()
-        metrics_by_slug, resolved_metrics, sources = resolve_run_metrics(experiments, configs)
+        (
+            metrics_by_slug, ratios_by_slug, resolved_metrics, resolved_ratios, sources,
+        ) = resolve_run_metrics(experiments, configs)
         segment_names_by_slug, resolved_segments, segment_sources = resolve_run_segments(
             experiments, configs
         )
         windows_by_slug = {
-            experiment.slug: run_windows(experiment, as_of, metrics_by_slug[experiment.slug])
+            experiment.slug: run_windows(
+                experiment,
+                as_of,
+                (*metrics_by_slug[experiment.slug], *ratios_by_slug[experiment.slug]),
+            )
             for experiment in experiments
         }
         run = sql_generation.Run(
@@ -121,7 +127,7 @@ def run_daily_job(
             timings, failure, source_failures,
         ) = gather_sufficient_statistics(
             client, run, resolved_metrics, sources, resolved_segments, segment_sources,
-            segment_names_by_slug, as_of, validate_only,
+            segment_names_by_slug, as_of, validate_only, resolved_ratios,
         )
 
         # No lock: `as_completed` yields in this thread, so the accumulation below is
@@ -362,19 +368,17 @@ def writes_blobs(validate_only, sample_percent, outputs):
 
 
 def resolve_run_metrics(experiments, configs):
-    """Resolve the whole run's metrics from metric-hub, once, from every experiment's own names.
+    """Resolve the whole run's metrics and ratios from metric-hub, once, from every experiment's
+    own names.
 
-    Returns each experiment's own metric list (for `run_windows`, the statistics and the blob), the
-    resolved metrics by name (for `sql_generation.build_queries`, which scopes them to each
-    analysis unit's own experiments and groups them by source there), and the plan's source
-    definitions (for the SQL itself). A name that does not resolve, whether metric-hub has no
-    `nimbus/` definition for it or its windows are not ones Highwind can express, is reported
-    against every experiment that asked for it rather than failing the run or that experiment.
-
-    A name that resolves as a ratio instead (`metrics.split_resolved_ratios`) is reported the same
-    way when its own components do not resolve. A ratio that does resolve is left out of
-    `metrics_by_slug`: Highwind reports a ratio's own window results separately, not as one more
-    entry in an experiment's metric list.
+    Returns each experiment's own metric list and own ratio list (for `run_windows`, the
+    statistics and the analysis results), the resolved metrics and ratios by name (for
+    `sql_generation.build_queries`, which scopes them to each analysis unit's own experiments and
+    groups them by source there), and the plan's source definitions (for the SQL itself). A name
+    that does not resolve, whether metric-hub has no `nimbus/` definition for it, its windows are
+    not ones Highwind can express, or (for a ratio) its numerator and denominator read different
+    sources or declare different windows, is reported against every experiment that asked for it
+    rather than failing the run or that experiment.
     """
     requested = {name for experiment in experiments for name in experiment.metric_names}
     plan = build_aggregation_plan(configs, requested)
@@ -383,19 +387,22 @@ def resolve_run_metrics(experiments, configs):
         plan, resolved_metrics, unresolved_metrics
     )
     ratio_names = {*resolved_ratios, *unresolved_ratios}
-    metrics_by_slug = {}
+    metrics_by_slug, ratios_by_slug = {}, {}
     for experiment in experiments:
         exp_metrics, metric_problems = metrics_for_experiment(
             experiment, resolved_metrics, unresolved_metrics, ratio_names
         )
-        _, ratio_problems = ratios_for_experiment(experiment, resolved_ratios, unresolved_ratios)
+        exp_ratios, ratio_problems = ratios_for_experiment(
+            experiment, resolved_ratios, unresolved_ratios
+        )
         metrics_by_slug[experiment.slug] = exp_metrics
+        ratios_by_slug[experiment.slug] = exp_ratios
         for problem in (*metric_problems, *ratio_problems):
             logger.warning(
                 f"{experiment.slug}: metric {problem.name!r} not computed: {problem.reason}",
                 extra={"experiment_slug": experiment.slug, "metric": problem.name},
             )
-    return metrics_by_slug, resolved_metrics, plan.sources
+    return metrics_by_slug, ratios_by_slug, resolved_metrics, resolved_ratios, plan.sources
 
 
 def resolve_run_segments(experiments, configs):
@@ -429,7 +436,7 @@ def resolve_run_segments(experiments, configs):
 
 def gather_sufficient_statistics(
     client, run, resolved_metrics, sources, resolved_segments, segment_sources,
-    segment_names_by_slug, as_of, validate_only,
+    segment_names_by_slug, as_of, validate_only, resolved_ratios=None,
 ):
     """Run the shared scan: cohort once, each resolved segment source's own flags once, then one
     query per (source, unit) pair with something to compute, split by slug.
@@ -438,8 +445,10 @@ def gather_sufficient_statistics(
     unchanged (a segment whose source failed still carries its name; its own failure shows on its
     cells instead, via the last item), the timings, whatever made the whole shared scan fail
     (`None` on a normal run, recorded as an error grid on every experiment), and the segment
-    sources that failed to materialize, by (source, analysis unit).
+    sources that failed to materialize, by (source, analysis unit). `resolved_ratios` defaults to
+    none resolved, which is every run until a parser with `AggregationPlan.ratios` is installed.
     """
+    resolved_ratios = resolved_ratios or {}
     if not run.experiments:
         return {}, {}, {}, segment_names_by_slug, [], None, {}
     try:
@@ -450,7 +459,7 @@ def gather_sufficient_statistics(
             client, run, resolved_segments, segment_sources, cohort_table, as_of, validate_only
         )
         queries = sql_generation.build_queries(
-            run, resolved_metrics, sources, cohort_table, unit_segments_table
+            run, resolved_metrics, resolved_ratios, sources, cohort_table, unit_segments_table
         )
         cells_by_slug, timings = sql_running.run_queries(
             client, queries, validate_only=validate_only
