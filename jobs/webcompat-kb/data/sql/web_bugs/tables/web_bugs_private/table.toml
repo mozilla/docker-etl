@@ -89,3 +89,11 @@ mode = "NULLABLE"
 [configuration.fields.value]
 type = "STRING"
 mode = "NULLABLE"
+
+[public_url]
+type = "STRING"
+mode = "NULLABLE"
+
+[public_number]
+type = "INTEGER"
+mode = "NULLABLE"

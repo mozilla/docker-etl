@@ -80,6 +80,11 @@ class WebBugsRow(BaseModel):
     configuration: Optional[list[ConfigurationValue]]
 
 
+class WebBugsPrivateRow(WebBugsRow):
+    public_url: Optional[str]
+    public_number: Optional[int]
+
+
 OutputT = TypeVar("OutputT", bound=BaseModel)
 
 
@@ -424,8 +429,32 @@ class WebBugsPrivateRepo(WebBugsRepo):
     repo = "webcompat/web-bugs-private"
     private_milestone = None
 
+    public_url_re = re.compile(r"<!--\s*@public_url:\s*(\S+)\s*-->")
+    public_number_re = re.compile(
+        r"^https://github\.com/webcompat/web-bugs/issues/(\d+)$"
+    )
+
     def skip_from_file(self, issue: github.GitHubIssue) -> bool:
         return False
+
+    def process_issue(self, issue: github.GitHubIssue) -> WebBugsPrivateRow:
+        row = super().process_issue(issue)
+        public_url = self.parse_public_url(row.body)
+        return WebBugsPrivateRow(
+            **dict(row),
+            public_url=public_url,
+            public_number=self.parse_public_number(public_url),
+        )
+
+    def parse_public_url(self, body: str) -> Optional[str]:
+        m = self.public_url_re.search(body)
+        return m.group(1) if m else None
+
+    def parse_public_number(self, public_url: Optional[str]) -> Optional[int]:
+        if public_url is None:
+            return None
+        m = self.public_number_re.match(public_url)
+        return int(m.group(1)) if m else None
 
 
 class SourceState(BaseModel):
