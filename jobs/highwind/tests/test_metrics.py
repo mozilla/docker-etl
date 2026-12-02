@@ -1,10 +1,12 @@
 """Resolving a run's metric names against metric-hub's aggregation plan."""
 
 import types
+from urllib.parse import urljoin
 
 import pytest
 from metric_config_parser.aggregation import BucketedAggregation, Combine
 from metric_config_parser.aggregation_plan import AggregationMetric, AggregationPlan
+from metric_config_parser.config import ConfigCollection
 
 from highwind import metrics, sql_generation
 from highwind.discovery import Experiment, MetricDisplay
@@ -441,3 +443,28 @@ def test_a_yes_no_metric_is_never_clipped_even_with_a_threshold_set():
     setting = metrics.winsorize_mode(metric_with(is_yes_no=True, winsorize_threshold=500))
 
     assert setting == metrics.Winsorize(metrics.WinsorizeMode.OFF)
+
+
+def test_load_metric_hub_loads_the_root_and_the_jetstream_subtree(monkeypatch):
+    calls = []
+
+    def fake_from_github_repo(
+        repo_url=None,
+        is_private=False,
+        path=None,
+        depth=None,
+        validate_nimbus=True,
+        strict_nimbus=False,
+    ):
+        calls.append((repo_url, path, validate_nimbus))
+        return ConfigCollection()
+
+    monkeypatch.setattr(metrics.ConfigCollection, "from_github_repo", fake_from_github_repo)
+
+    metrics.load_metric_hub()
+
+    jetstream_url = urljoin(f"{ConfigCollection.repo_url}/", "tree/main/jetstream/")
+    assert calls == [
+        (ConfigCollection.repo_url, None, False),
+        (jetstream_url, None, False),
+    ]
