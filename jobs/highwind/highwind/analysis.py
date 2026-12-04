@@ -146,6 +146,7 @@ def run_daily_job(
                     segment_failures_for_experiment(
                         experiment, segment_names_by_slug, resolved_segments, source_failures
                     ),
+                    ratios_by_slug[experiment.slug],
                 )
                 for experiment in experiments
             ]
@@ -205,6 +206,7 @@ def run_daily_job(
                 run_log,
                 outputs,
                 workers,
+                ratios_by_slug,
             )
         return summaries
 
@@ -228,7 +230,13 @@ def publish_analyses(
     run_log,
     outputs,
     workers,
+    ratios_by_slug=None,
 ):
+    """`ratios_by_slug` defaults to none resolved, which is every run until a parser with
+    `AggregationPlan.ratios` is installed; a resolved ratio is published as one more entry in its
+    experiment's `metrics` list, alongside its ordinary metrics (see `HighwindMetricResult`, which
+    carries nothing ratio-specific)."""
+    ratios_by_slug = ratios_by_slug or {}
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for experiment in experiments:
             pool.submit(
@@ -239,7 +247,10 @@ def publish_analyses(
                 output_writing.build_analysis,
                 experiment,
                 as_of,
-                metrics_by_slug[experiment.slug],
+                (
+                    *metrics_by_slug[experiment.slug],
+                    *ratios_by_slug.get(experiment.slug, ()),
+                ),
                 results_by_slug.get(experiment.slug, []),
                 cells_by_slug.get(experiment.slug, {}),
                 units_by_slug.get(experiment.slug, {}),
@@ -614,28 +625,31 @@ def report_progress(summary, done, total):
 
 
 def analyze_experiment(
-    experiment, windows, metrics, cells, shared_failure, segment_names=(discovery.ALL_ENROLLED,),
-    segment_failures=None,
+    experiment, windows, metrics, cells, shared_failure,
+    segment_names=(discovery.ALL_ENROLLED,), segment_failures=None, ratios=(),
 ):
     """One experiment's statistics, from cells the shared scan already produced.
 
     Wrapped so a failure is recorded against this experiment's cells and the loop continues. The
     unit of isolation is the experiment because that is the unit a user reads: one experiment whose
-    statistics blow up should not cost the others their results. `metrics` is this experiment's own
-    resolved list, not the run's full set: two experiments can ask for different metrics.
-    `segment_names` is this experiment's own full segment set, `all_enrolled` first, the same way.
-    `segment_failures` maps one of those names to the error its own data source hit, so that
-    segment's cells record it instead of reading as `not_started`.
+    statistics blow up should not cost the others their results. `metrics` and `ratios` are this
+    experiment's own resolved lists, not the run's full sets: two experiments can ask for different
+    metrics. `ratios` defaults to none, which is every experiment until a parser with
+    `AggregationPlan.ratios` is installed. `segment_names` is this experiment's own full segment
+    set, `all_enrolled` first, the same way. `segment_failures` maps one of those names to the error
+    its own data source hit, so that segment's cells record it instead of reading as `not_started`.
     """
     try:
         if shared_failure is not None:
-            return failed_summary(experiment, windows, metrics, segment_names, shared_failure)
+            return failed_summary(
+                experiment, windows, (*metrics, *ratios), segment_names, shared_failure
+            )
         if not windows:
             # Younger than the shortest window, so no unit has completed one and there is nothing
             # to compute. Its cells are all `not_started` by construction.
             return experiment_summary(experiment, []), []
         results = gbstats_compute.compute_statistics(
-            experiment, metrics, windows, cells, segments=segment_names,
+            experiment, (*metrics, *ratios), windows, cells, segments=segment_names,
             segment_failures=segment_failures,
         )
         return experiment_summary(experiment, results), results
@@ -647,7 +661,9 @@ def analyze_experiment(
             f"{experiment.slug} failed", extra={"experiment_slug": experiment.slug}
         )
         try:
-            return failed_summary(experiment, windows, metrics, segment_names, error)
+            return failed_summary(
+                experiment, windows, (*metrics, *ratios), segment_names, error
+            )
         except Exception as while_recording:
             # A failure while recording a failure must not propagate: it would come back out of
             # future.result() and cost every other experiment its results, which is exactly the
@@ -671,7 +687,8 @@ def failed_summary(experiment, windows, metrics, segment_names, error):
 
     Without this the error rate cannot see an outage: an experiment that produced nothing would
     write no rows and so contribute nothing to the denominator, making total failure look like
-    perfect health.
+    perfect health. `metrics` already carries both the experiment's metrics and its ratios, combined
+    by the caller (`analyze_experiment`).
     """
     results = gbstats_compute.compute_statistics(
         experiment, metrics, windows, cells={}, failure=error, segments=segment_names
