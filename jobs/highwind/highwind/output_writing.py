@@ -342,6 +342,86 @@ SUFFICIENT_STATS_SCHEMA = [
             "skipped_too_few."
         ),
     ),
+    bigquery.SchemaField(
+        "sum_m",
+        "FLOAT64",
+        description=(
+            "A ratio metric's numerator, summed over this window. NULL for a non-ratio metric."
+        ),
+    ),
+    bigquery.SchemaField(
+        "sum_m_squares",
+        "FLOAT64",
+        description="Sum of squares of the same per-unit numerator values.",
+    ),
+    bigquery.SchemaField(
+        "sum_d",
+        "FLOAT64",
+        description="A ratio metric's denominator, summed over this window.",
+    ),
+    bigquery.SchemaField(
+        "sum_d_squares",
+        "FLOAT64",
+        description="Sum of squares of the same per-unit denominator values.",
+    ),
+    bigquery.SchemaField(
+        "sum_m_d",
+        "FLOAT64",
+        description="Sum of products of the per-unit numerator and denominator values.",
+    ),
+    bigquery.SchemaField(
+        "pre_sum_m",
+        "FLOAT64",
+        description="The numerator's own covariate, summed over the pre-enrollment window.",
+    ),
+    bigquery.SchemaField(
+        "pre_sum_m_squares",
+        "FLOAT64",
+        description="Sum of squares of the numerator's covariate.",
+    ),
+    bigquery.SchemaField(
+        "pre_sum_d",
+        "FLOAT64",
+        description="The denominator's own covariate, summed over the pre-enrollment window.",
+    ),
+    bigquery.SchemaField(
+        "pre_sum_d_squares",
+        "FLOAT64",
+        description="Sum of squares of the denominator's covariate.",
+    ),
+    bigquery.SchemaField(
+        "pre_sum_m_d",
+        "FLOAT64",
+        description="Sum of products of the numerator's and denominator's covariates.",
+    ),
+    bigquery.SchemaField(
+        "sum_m_post_m_pre",
+        "FLOAT64",
+        description="Sum of products of the numerator's post-enrollment value and its covariate.",
+    ),
+    bigquery.SchemaField(
+        "sum_d_post_d_pre",
+        "FLOAT64",
+        description=(
+            "Sum of products of the denominator's post-enrollment value and its covariate."
+        ),
+    ),
+    bigquery.SchemaField(
+        "sum_m_post_d_pre",
+        "FLOAT64",
+        description=(
+            "Sum of products of the numerator's post-enrollment value and the denominator's "
+            "covariate."
+        ),
+    ),
+    bigquery.SchemaField(
+        "sum_m_pre_d_post",
+        "FLOAT64",
+        description=(
+            "Sum of products of the numerator's covariate and the denominator's post-enrollment "
+            "value."
+        ),
+    ),
 ]
 
 # One row per log record the run emitted. The columns after the first three are the ones
