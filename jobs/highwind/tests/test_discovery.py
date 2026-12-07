@@ -143,9 +143,15 @@ class FakeClient:
 
     def __init__(self, rows):
         self.rows = rows
+        self.job_config = None
 
     def query(self, sql, job_config=None):
+        self.job_config = job_config
         return types.SimpleNamespace(result=lambda: self.rows)
+
+
+def query_parameter(client, name):
+    return next(param for param in client.job_config.query_parameters if param.name == name)
 
 
 def test_an_experiment_is_analysed_at_the_unit_its_own_recipe_randomized_on():
@@ -394,6 +400,22 @@ def test_a_unit_this_app_does_not_declare_is_skipped_even_where_another_app_decl
 
     assert experiments == []
     assert [why for _, why, _ in skipped if "fenix" in why and "group_id" in why]
+
+
+def test_discover_queries_firefox_desktop_by_default():
+    client = FakeClient([mirror_row()])
+
+    discovery.discover(client, AS_OF)
+
+    assert query_parameter(client, "app_name").value == "firefox_desktop"
+
+
+def test_discover_queries_the_app_it_is_given():
+    client = FakeClient([mirror_row()])
+
+    discovery.discover(client, AS_OF, app="fenix")
+
+    assert query_parameter(client, "app_name").value == "fenix"
 
 
 def test_a_recipe_refused_for_its_age_carries_the_experiment_its_blob_is_built_from():

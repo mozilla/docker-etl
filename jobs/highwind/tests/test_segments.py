@@ -86,6 +86,16 @@ def test_a_resolving_parser_builds_sources_and_segments_from_the_plan(monkeypatc
     )
 
 
+def test_build_segment_plan_resolves_against_the_app_it_is_given(monkeypatch):
+    def fake_segment_plan(configs, app_name, names):
+        assert app_name == "fenix"
+        return FakePlan(sources={}, segments={}, missing=list(names))
+
+    monkeypatch.setattr(segments, "segment_plan", fake_segment_plan)
+
+    segments.build_segment_plan(object(), ["regular_user"], app="fenix")
+
+
 def test_an_inline_only_name_is_reported_missing_even_when_the_parser_resolves_others(
     monkeypatch,
 ):

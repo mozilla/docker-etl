@@ -41,10 +41,10 @@ MAX_WINDOW_DAYS = 180
 # skip rather than silently dropped.
 MAX_EXPERIMENT_AGE_DAYS = 365
 
-# Desktop only for the proof of concept, and experiments only: rollouts have no randomized control
+# The app a run analyses when none is given. Experiments only: rollouts have no randomized control
 # to compare against until the synthetic-control work lands, and Jetstream skips them today, so
 # including them would be new analysis rather than a port.
-APP_NAME = "firefox_desktop"
+DEFAULT_APP_NAME = "firefox_desktop"
 
 ALL_ENROLLED = "all_enrolled"
 ALL_ENROLLED_NAME = "All enrolled"
@@ -216,8 +216,8 @@ def segment_display(segment_configs):
     }
 
 
-def discover(client, as_of, limit=None, only_slugs=None):
-    """Experiments to analyse on `as_of`, read from the mirror.
+def discover(client, as_of, app=DEFAULT_APP_NAME, limit=None, only_slugs=None):
+    """Experiments to analyse on `as_of` for one app, read from the mirror.
 
     `reference_branch` is occasionally absent in the mirror, and a comparison needs one, so those
     are skipped rather than guessed at: picking a reference silently would invert the sign of every
@@ -228,7 +228,7 @@ def discover(client, as_of, limit=None, only_slugs=None):
     """
     job_config = bigquery.QueryJobConfig(
         query_parameters=[
-            bigquery.ScalarQueryParameter("app_name", "STRING", APP_NAME),
+            bigquery.ScalarQueryParameter("app_name", "STRING", app),
             bigquery.ScalarQueryParameter("as_of", "DATE", as_of),
         ]
     )

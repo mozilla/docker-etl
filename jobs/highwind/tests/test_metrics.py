@@ -47,6 +47,27 @@ def plan_of(metrics_by_name, missing=()):
     return AggregationPlan(sources={}, metrics=metrics_by_name, ratios={}, missing=list(missing))
 
 
+def test_build_aggregation_plan_resolves_against_firefox_desktop_by_default(monkeypatch):
+    def fake_aggregation_plan(configs, app, names):
+        assert app == "firefox_desktop"
+        return plan_of({})
+
+    monkeypatch.setattr(metrics, "aggregation_plan", fake_aggregation_plan)
+
+    metrics.build_aggregation_plan(object(), ["active_hours"])
+
+
+def test_build_aggregation_plan_resolves_against_the_app_it_is_given(monkeypatch):
+    def fake_aggregation_plan(configs, app, names):
+        assert app == "fenix"
+        assert names == ["active_hours"]
+        return plan_of({})
+
+    monkeypatch.setattr(metrics, "aggregation_plan", fake_aggregation_plan)
+
+    metrics.build_aggregation_plan(object(), ["active_hours"], app="fenix")
+
+
 def test_a_cumulative_window_becomes_a_cumulative_rule():
     rules, reason = metrics.window_rules(aggregation_metric(cumulative_window=7))
 

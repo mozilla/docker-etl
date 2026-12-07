@@ -26,7 +26,7 @@ from urllib.parse import urljoin
 from metric_config_parser.aggregation_plan import aggregation_plan
 from metric_config_parser.config import ConfigCollection
 
-APP_NAME = "firefox_desktop"
+from .discovery import DEFAULT_APP_NAME
 
 CUMULATIVE = "cumulative"
 DISJOINT = "disjoint"
@@ -147,9 +147,9 @@ def load_metric_hub():
     return ConfigCollection.from_github_repos([ConfigCollection.repo_url, jetstream_url])
 
 
-def build_aggregation_plan(configs, metric_names):
+def build_aggregation_plan(configs, metric_names, app=DEFAULT_APP_NAME):
     """Resolve one run's metric names against metric-hub's `nimbus/` definitions for this app."""
-    return aggregation_plan(configs, APP_NAME, sorted(set(metric_names)))
+    return aggregation_plan(configs, app, sorted(set(metric_names)))
 
 
 def window_rules(aggregation_metric):
