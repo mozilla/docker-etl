@@ -90,9 +90,9 @@ FETCH=0 script/run_all.sh                            # same, without refreshing 
 ```
 
 `adhoc` keeps what it resolved in `resolved_adhoc`, so a daily run only resolves
-new queries. Any edit to `lineage.py` or `redash.py` changes the resolver's digest,
-and the next `adhoc` run resolves every query again (about 15 minutes and 60 GiB
-of query text read).
+new queries. Any edit to `lineage.py`, `grouping.py` or `redash.py` changes the
+resolver's digest, and the next `adhoc` run resolves every query again (about 15
+minutes and 60 GiB of query text read).
 
 The job needs Google application default credentials that can read the
 warehouse, `bigquery.jobs.listAll` in the projects `adhoc.py` lists, and write
@@ -155,3 +155,26 @@ Event extra keys are not matched: a query on an extra is credited to its event.
 
 SQL that cannot be parsed falls back to matching names, which skips columns
 that carry five or more metrics.
+
+A metric named in a query counts even where the query never reads the result,
+as in a CTE column nothing selects, since dropping the column breaks the query.
+
+Looker is the exception. Every query on an explore carries the explore's whole
+derived table, so a dashboard or Look is credited only with the columns its SQL
+reads, and the explore with every field it exposes. What decides the derived
+table's rows (WHERE, JOIN, HAVING, DISTINCT) counts for every tile.
+
+The derived table's GROUP BY counts too, unless the tile cannot tell how the
+rows were grouped. A metric_definitions tile summing dau gets the same totals
+whatever dimensions the table groups by, so a dimension counts there only when
+the tile reads it. The tile cannot tell when all of these hold:
+
+- It re-aggregates each aggregated column it reads the way the column adds up:
+  SUM over a SUM, COUNT or COUNTIF, MIN over a MIN, MAX over a MAX.
+- It reads grouped columns only outside aggregates, or with MIN, MAX or
+  COUNT(DISTINCT).
+- It has no aggregate that counts the groups, such as COUNT(*).
+- The derived table has no HAVING, QUALIFY, LIMIT or ROLLUP.
+
+Otherwise the tile is credited with every grouped dimension, as when it
+averages, counts rows, lists rows, or filters on a per-group value.

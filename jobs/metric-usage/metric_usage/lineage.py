@@ -64,6 +64,7 @@ Known limits, counted rather than hidden:
 
 import argparse
 import collections
+import contextlib
 import hashlib
 import json
 import pathlib
@@ -75,7 +76,7 @@ import jinja2
 import sqlglot
 from jinja2.sandbox import SandboxedEnvironment
 from sqlglot import exp
-from sqlglot.optimizer.scope import ScopeType, build_scope
+from sqlglot.optimizer.scope import Scope, ScopeType, build_scope
 
 from .common import (
     APP_DESCRIPTION,
@@ -96,6 +97,7 @@ from .common import (
 )
 
 from . import runs
+from .grouping import SelectColumns, adds_up, regroups, sees_grouping
 
 import logging
 
@@ -216,6 +218,85 @@ class Leaf(dict):
 
 
 EMPTY = Leaf()
+
+# Fields of each element of a labeled metric or map: ARRAY<STRUCT<key, value>>
+MAP_ELEMENT_FIELDS = ("key", "value")
+# Glean types whose column is an array of scalars, with no key or value
+SCALAR_ARRAY_TYPES = ("string_list",)
+# Functions that build an array of scalars, whose UNNEST element has no key or
+# value whatever metric went into it: SPLIT, REGEXP_EXTRACT_ALL,
+# JSON_EXTRACT_ARRAY and JSON_QUERY_ARRAY, JSON_VALUE_ARRAY and
+# JSON_EXTRACT_STRING_ARRAY, GENERATE_ARRAY, GENERATE_DATE_ARRAY, and [a, b]
+SCALAR_ARRAY_FUNCS = (
+    exp.Split,
+    exp.RegexpExtractAll,
+    exp.JSONExtractArray,
+    exp.JSONValueArray,
+    exp.GenerateSeries,
+    exp.GenerateDateArray,
+    exp.Array,
+)
+
+# Names Holds.rows where a column's name would name one of Holds.columns
+ROWS = object()
+# Names Holds.grouping the same way
+GROUPING = object()
+
+
+class Holds:
+    """What a held scope or temp table holds until something reads it.
+
+    columns has what each output column's expression touched. rows has what
+    decides the scope's rows rather than one column (WHERE, JOIN, an UNNEST in
+    FROM). grouping has what the scope groups by, kept apart from rows when a
+    reader that adds the groups back up sees the same results whatever they
+    are (see regroups()). kinds maps each output column to its column_kind()
+    when there is a grouping, for telling whether a read can see it
+    (sees_grouping())."""
+
+    def __init__(self):
+        self.columns = {}
+        self.rows = Leaf()
+        self.grouping = Leaf()
+        self.kinds = {}
+
+    def get(self, key):
+        """What is held under key: ROWS, GROUPING or a column's name."""
+        if key is ROWS:
+            return self.rows
+        if key is GROUPING:
+            return self.grouping
+        return self.columns.get(key, EMPTY)
+
+    def add(self, key, leaf):
+        """Hold leaf under key, with what is already there."""
+        if not leaf:
+            return
+        if key is ROWS or key is GROUPING:
+            merge_into(self.get(key), leaf)
+        else:
+            merge_into(self.columns.setdefault(key, Leaf()), leaf)
+
+    def leaves(self):
+        """Everything held."""
+        return [self.rows, self.grouping, *self.columns.values()]
+
+
+def is_map_element(leaf, unnest):
+    """Whether leaf, the element of unnest, could have key and value. A
+    labeled counter or a map is one metric, so the element of its UNNEST is a
+    Leaf with no fields to find key or value in. Not the element of an UNNEST
+    of SPLIT(metrics.string.x, ',') and the like, which is a scalar, nor one
+    whose every metric was read from a column of a scalar array type."""
+    if not isinstance(leaf, Leaf) or not leaf:
+        return False
+    if any(isinstance(a, SCALAR_ARRAY_FUNCS) for a in unnest.expressions):
+        return False
+    for _, via, _, _ in leaf.values():
+        path = "." + str(via).rsplit(":", 1)[-1] + "."
+        if not any(f".{t}." in path for t in SCALAR_ARRAY_TYPES):
+            return True
+    return False
 
 
 def merge_into(acc, leaf):
@@ -343,7 +424,7 @@ def insert(tree, parts, leaf):
 class Resolver:
     """Evaluates the shapes of one query, given the shapes of its tables."""
 
-    def __init__(self, tables, project, reads=None, udfs=None):
+    def __init__(self, tables, project, reads=None, udfs=None, hold_unread=False, table_holds=None):
         self.tables = tables  # normalized table id -> Struct
         self.project = project
         self.udfs = udfs or {}  # SQL function name -> (params, body)
@@ -359,6 +440,196 @@ class Resolver:
         self.active = set()
         self.touched = Leaf()  # every metric any column reference reached
         self.star_tables = set()  # base tables read with SELECT *
+        # With hold_unread, what a CTE or derived table names counts as touched
+        # only when something reads it: each column's touches are held in
+        # held[id(scope)].columns, and what decides the scope's rows (WHERE,
+        # JOIN, GROUP BY, an UNNEST in FROM) in held[id(scope)].rows. A
+        # read adds the column's and the rows' to whatever is being evaluated,
+        # every time, so each reader gets them. They are held by scope, not
+        # left in self.touched, because a scope is evaluated once, memoized,
+        # in the context of whichever reader reached it first.
+        self.hold_unread = hold_unread
+        self.held = collections.defaultdict(Holds)
+        self.union_branches = set()  # ids of the UNION branches of held scopes
+        self.held_roots = set()  # ids of temp table statements' roots, held too
+        # temp table id -> its root's holds, shared by every statement's
+        # Resolver in a script; read like a held scope's
+        self.table_holds = table_holds if table_holds is not None else {}
+
+    def is_held(self, scope):
+        """Whether what scope's columns name waits for a reader. Not for a
+        recursive CTE: its branches are recomputed after their holds were
+        read, so there it all counts, as without hold_unread."""
+        if not self.hold_unread:
+            return False
+        if id(scope) in self.union_branches or id(scope) in self.held_roots:
+            return True
+        if scope.scope_type == ScopeType.DERIVED_TABLE:
+            return True
+        if scope.scope_type == ScopeType.CTE:
+            w = scope.expression.parent.parent if scope.expression.parent else None
+            return not (isinstance(w, exp.With) and w.args.get("recursive"))
+        return False
+
+    def mark_unions(self, root):
+        """Hold a CTE's UNION branches too. Before anything is evaluated, and
+        parents first, as nested unions are branches of branches."""
+        for sc in reversed(list(root.traverse())):
+            if sc.union_scopes and self.is_held(sc):
+                self.union_branches.update(id(b) for b in sc.union_scopes)
+
+    @contextlib.contextmanager
+    def holding(self, scope, key):
+        """What the block touches is held under key of scope when scope is
+        held, and counted as touched otherwise."""
+        if not self.is_held(scope):
+            yield
+            return
+        outer, self.touched = self.touched, Leaf()
+        try:
+            yield
+        finally:
+            caught, self.touched = self.touched, outer
+            if caught:
+                self.held[id(scope)].add(key, caught)
+
+    def holds_of(self, src):
+        """The holds of a source, a held scope or a temp table, or None."""
+        if not self.hold_unread:
+            return None
+        if isinstance(src, Scope):
+            return self.held.get(id(src))
+        if isinstance(src, exp.Table):
+            return self.table_holds.get(norm_table(src, self.project))
+        return None
+
+    def read_column(self, src, name=None, path=(), value=None, node=None, reader=None):
+        """Something read column name of src (every column when None): what
+        the column and the rows' clauses touched count toward whatever is being
+        evaluated. Called after src is evaluated, so its holds are in.
+
+        Reading path inside a struct column (st.x of st) counts only what the
+        column held of the metrics that reach that field, and whatever it
+        touched without carrying it in its value.
+
+        node is the column reference and reader the SELECT whose FROM has src,
+        when known. What src groups by counts too unless that read cannot see
+        the grouping (see sees_grouping())."""
+        holds = self.holds_of(src)
+        if holds is None:
+            return
+        merge_into(self.touched, holds.rows)
+        if holds.grouping and (name is None or sees_grouping(holds.kinds.get(name), node, reader)):
+            merge_into(self.touched, holds.grouping)
+        if name is None:
+            for leaf in holds.columns.values():
+                merge_into(self.touched, leaf)
+            return
+        leaf = holds.columns.get(name)
+        if not leaf:
+            return
+        if path and isinstance(value, dict) and not isinstance(value, Leaf):
+            carried = set(flatten(value))
+            reached = set(flatten(access(value, list(path))))
+            leaf = Leaf({m: v for m, v in leaf.items() if m in reached or m not in carried})
+        merge_into(self.touched, leaf)
+
+    def lift(self, src, key, scope, target):
+        """Hold what column key of src held under target of scope: a column a
+        star forwards, or a branch's column a union lines up."""
+        holds = self.holds_of(src)
+        got = holds.get(key) if holds is not None else None
+        if got:
+            self.held[id(scope)].add(target, got)
+
+    def read_rows(self, scope):
+        """A SELECT reading FROM a held scope or temp table depends on its rows
+        even with no column named, as in SELECT COUNT(*) FROM cte. On what
+        a source groups by too, unless the SELECT aggregates over it alone
+        (see adds_up())."""
+        if not self.hold_unread:
+            return
+        sources = [src for _, src in self.selected(scope)]
+        for src in sources:
+            if isinstance(src, Scope) and self.is_held(src):
+                self.source_shape(src, scope)
+            holds = self.holds_of(src)
+            if holds is None:
+                continue
+            merge_into(self.touched, holds.rows)
+            if holds.grouping and not (len(sources) == 1 and adds_up(scope.expression)):
+                merge_into(self.touched, holds.grouping)
+
+    def release_all(self, root):
+        """Count everything held, as without hold_unread. What the temp tables
+        the statement names hold too: that is shared with the other
+        statements' Resolvers, and a scope that failed may be what read one."""
+        for holds in self.held.values():
+            for leaf in holds.leaves():
+                merge_into(self.touched, leaf)
+        self.held.clear()
+        named = {norm_table(t, self.project) for t in root.expression.find_all(exp.Table)}
+        for name in named & self.table_holds.keys():
+            for leaf in self.table_holds[name].leaves():
+                merge_into(self.touched, leaf)
+
+    def resolve(self, root, temp=None):
+        """(outputs, unread) for one statement's root scope, with every scope
+        evaluated (see touch_all()). unread has the exception type of each
+        that could not be.
+
+        Under hold_unread the order of these steps matters, so they are only
+        taken here: the union branches are marked before anything is
+        evaluated, and the root before the scopes it never reached. temp names
+        the temp table the statement builds, whose columns are then held like
+        a CTE's for the statements after it. A scope that could not be
+        evaluated may be what reads a held column, so then everything held
+        counts, as without hold_unread."""
+        if self.hold_unread:
+            if temp:
+                self.held_roots.add(id(root))
+            self.mark_unions(root)
+        out = self.outputs(root)
+        unread = self.touch_all(root)
+        if self.hold_unread and unread:
+            self.release_all(root)
+        elif self.hold_unread and temp:
+            self.table_holds[temp] = self.held.pop(id(root), Holds())
+        return out, unread
+
+    def touch_all(self, root):
+        """Evaluate every scope, including ones the final SELECT never reaches.
+
+        A metric named in a CTE that the output reads only through a construct
+        the resolver cannot follow should still count as named, as a filter at
+        worst, rather than disappear. Scopes already evaluated are memoized, so
+        this costs little.
+
+        Returns the exception type of each scope that could not be evaluated,
+        so the caller can say the result is partial rather than ok.
+
+        Under hold_unread, scopes are evaluated parents first, and one whose
+        parent never reached it is evaluated for its nearest held ancestor's
+        rows: a subquery in a CTE nothing reads is held with that CTE rather
+        than counted."""
+        unread = []
+        scopes = list(root.traverse())
+        if self.hold_unread:
+            scopes.reverse()
+        for sc in scopes:
+            if isinstance(sc.expression, (exp.Select, exp.SetOperation)):
+                anc = sc.parent
+                while anc is not None and not self.is_held(anc):
+                    anc = anc.parent
+                try:
+                    if self.hold_unread and anc is not None and not self.is_held(sc):
+                        with self.holding(anc, ROWS):
+                            self.outputs(sc)
+                    else:
+                        self.outputs(sc)
+                except Exception as e:
+                    unread.append(type(e).__name__)
+        return unread
 
     # sources
 
@@ -395,26 +666,16 @@ class Resolver:
             return self.outputs(src)
         return {}
 
-    def lookup(self, parts, scope):
-        """A column path resolved against the scope's sources, then its parents."""
+    def lookup(self, parts, scope, node=None):
+        """A column path resolved against the scope's sources, then its parents.
+        node is the column reference, when there is one."""
         if self.bindings and parts[0] in self.bindings[-1]:
             return access(self.bindings[-1][parts[0]], parts[1:])
         while scope is not None:
             sources = {k.lower(): v for k, v in scope.sources.items()}
-            if parts[0] in sources:
-                whole = self.source_shape(sources[parts[0]], scope)
-                # A bare name that is both a table's alias and one of its
-                # columns is the column: in `FROM firefox_desktop.events,
-                # UNNEST(events) AS event` it is the events array, not the row.
-                if (
-                    len(parts) == 1
-                    and isinstance(sources[parts[0]], exp.Table)
-                    and isinstance(whole, dict)
-                    and not isinstance(whole, Leaf)
-                    and parts[0] in whole
-                ):
-                    return whole[parts[0]]
-                got = access(whole, parts[1:])
+            aliased = parts[0] in sources
+            if aliased:
+                got = self._lookup_alias(parts, sources[parts[0]], scope, node)
                 # `FROM firefox_desktop.metrics` gives the table the implicit
                 # alias `metrics`, the same name as its metrics column, and
                 # metrics.counter.x means the column; so does `UNNEST(events)
@@ -422,34 +683,9 @@ class Resolver:
                 # finds nothing, fall through to reading it as a column.
                 if got or len(parts) == 1:
                     return got
-                fell_through = True
-            else:
-                fell_through = False
-            # An unqualified name can only come from what this SELECT reads.
-            # scope.sources also lists every CTE in the query, including ones
-            # still being resolved, and searching those caches empty results.
-            # Sources in FROM order, stopping at the first that carries
-            # something under the name. A CTE lists every output column, so an
-            # earlier source can have the name with nothing in it while a later
-            # one holds the metric; stopping at the first name, not the first
-            # value, lost most of mobile_search_clients_daily_v2's columns.
-            empty = None
-            for alias, src in self.selected(scope):
-                # A column an alias hides is a table's (or CTE's), never an
-                # UNNEST element's. Evaluating every UNNEST here as well sent
-                # each t.x that carries nothing through all of its siblings:
-                # a Looker query with 60 UNNESTs over clients_daily recomputed
-                # them past ten minutes.
-                if fell_through and isinstance(getattr(src, "expression", None), exp.Unnest):
-                    continue
-                s = self.source_shape(src, scope)
-                if isinstance(s, dict) and not isinstance(s, Leaf) and parts[0] in s:
-                    got = access(s, parts)
-                    if got:
-                        return got
-                    empty = got if empty is None else empty
-            if empty is not None:
-                return empty
+            got = self._lookup_column(parts, scope, node, skip_unnests=aliased)
+            if got is not None:
+                return got
             # Only a correlated subquery or an UNNEST can see the enclosing
             # query's sources. A CTE or a subquery in FROM cannot, and climbing
             # out of one into the main query's FROM evaluated that FROM's UNNEST
@@ -458,6 +694,94 @@ class Resolver:
                 break
             scope = scope.parent
         return EMPTY
+
+    def _lookup_alias(self, parts, src, scope, node):
+        """parts read as a path under src, the source parts[0] is the alias
+        of. What the column it reaches held counts as read (read_column())."""
+        whole = self.source_shape(src, scope)
+        if len(parts) == 1:
+            # A bare name that is both a table's alias and one of its columns
+            # is the column: in `FROM firefox_desktop.events, UNNEST(events)
+            # AS event` it is the events array, not the row.
+            if (
+                isinstance(src, exp.Table)
+                and isinstance(whole, dict)
+                and not isinstance(whole, Leaf)
+                and parts[0] in whole
+            ):
+                return whole[parts[0]]
+            self.read_column(src)
+            return whole
+        got = access(whole, parts[1:])
+        # A column that is there but carries nothing is still read: a scalar
+        # subquery's COUNT(*) has an empty shape and its WHERE held for the
+        # column.
+        if got or (isinstance(whole, dict) and not isinstance(whole, Leaf) and parts[1] in whole):
+            # scope.sources lists every CTE, so a subquery can find one its
+            # own FROM does not read; whose FROM does is not known here
+            selects = any(s is src for _, s in self.selected(scope))
+            self.read_column(
+                src,
+                parts[1],
+                path=parts[2:],
+                value=access(whole, parts[1:2]),
+                node=node,
+                reader=scope.expression if selects else None,
+            )
+        return got
+
+    def _lookup_column(self, parts, scope, node, skip_unnests):
+        """parts read as a column of what this SELECT reads in its FROM and
+        JOINs, or None when none of them has the name.
+
+        An unqualified name can only come from what this SELECT reads.
+        scope.sources also lists every CTE in the query, including ones still
+        being resolved, and searching those caches empty results. Sources in
+        FROM order, stopping at the first that carries something under the
+        name. A CTE lists every output column, so an earlier source can have
+        the name with nothing in it while a later one holds the metric;
+        stopping at the first name, not the first value, lost most of
+        mobile_search_clients_daily_v2's columns.
+
+        skip_unnests when parts[0] is also an alias that found nothing: a
+        column an alias hides is a table's (or CTE's), never an UNNEST
+        element's. Evaluating every UNNEST here as well sent each t.x that
+        carries nothing through all of its siblings: a Looker query with 60
+        UNNESTs over clients_daily recomputed them past ten minutes."""
+        empty = None
+        element = None
+        for _, src in self.selected(scope):
+            unnest = getattr(src, "expression", None)
+            is_unnest = isinstance(unnest, exp.Unnest)
+            if skip_unnests and is_unnest:
+                continue
+            s = self.source_shape(src, scope)
+            # A bare key or value is the field of a map's UNNEST element, as
+            # h.value is after UNNEST(...) AS h, unless another source has
+            # the name. Only these two names: any other bare name could be a
+            # column of a FROM table that carries nothing.
+            if (
+                element is None
+                and is_unnest
+                and parts[0] in MAP_ELEMENT_FIELDS
+                and is_map_element(s, unnest)
+            ):
+                element = s
+                continue
+            if isinstance(s, dict) and not isinstance(s, Leaf) and parts[0] in s:
+                self.read_column(
+                    src,
+                    parts[0],
+                    path=parts[1:],
+                    value=s[parts[0]],
+                    node=node,
+                    reader=scope.expression,
+                )
+                got = access(s, parts)
+                if got:
+                    return got
+                empty = got if empty is None else empty
+        return empty if empty is not None else element
 
     def selected(self, scope):
         """(alias, source) for what this SELECT reads in its FROM and JOINs.
@@ -572,7 +896,7 @@ class Resolver:
         if isinstance(node, (exp.Column, exp.Dot)):
             parts = path_parts(node)
             if parts:
-                got = self.lookup(parts, scope)
+                got = self.lookup(parts, scope, node)
                 merge_into(self.touched, referenced(got, parts[-1]))
                 return got
             if isinstance(node, exp.Dot):
@@ -932,95 +1256,206 @@ class Resolver:
 
     def _outputs(self, scope):
         if scope.union_scopes:
-            # BigQuery lines branches up by position, but a star over a table
-            # only yields the columns known to carry a metric, so positions do
-            # not survive it. A column with the same name in both branches is
-            # matched by name; the rest by position.
-            branches = [self.outputs(b) for b in scope.union_scopes]
-            if not isinstance(scope.expression, exp.Union):
-                # EXCEPT and INTERSECT return the left branch's rows; the right
-                # one only decides which, so its metrics are filters
-                return dict(branches[0])
-            names = list(branches[0])
-            merged = {n: branches[0][n] for n in names}
-            for br in branches[1:]:
-                for i, (name, val) in enumerate(br.items()):
-                    if name in merged:
-                        merged[name] = merge_shapes(merged[name], val)
-                    elif i < len(names) and names[i] not in br:
-                        merged[names[i]] = merge_shapes(merged[names[i]], val)
-                    else:
-                        # The first branch may not list it at all: a star over
-                        # a table nothing builds yields no columns, as in
-                        # telemetry.events_v1, whose first branch reads the old
-                        # parquet-era events table.
-                        merged[name] = val
-            return merged
-
+            return self._union_outputs(scope)
         select = scope.expression
         out = {}
         if not isinstance(select, exp.Select):
             return out
+        held = self.is_held(scope)
+        # whether what GROUP BY touches is held apart from the rows, for the
+        # readers that can see it
+        split = held and select.args.get("group") is not None and not regroups(select)
+        if held:
+            # What the FROM and JOINs read decides the rows. Evaluated here, an
+            # UNNEST's array is held for the rows, not for whichever column's
+            # lookup happens to reach it first.
+            with self.holding(scope, ROWS):
+                for _, src in self.selected(scope):
+                    self.source_shape(src, scope)
+        cols = SelectColumns(select)
         for i, proj in enumerate(select.expressions):
             star = star_of(proj)
             if star is not None:
-                self.expand_star(proj, star, scope, out)
+                with self.holding(scope, ROWS):
+                    self.expand_star(proj, star, scope, out, cols)
                 continue
             name = (proj.alias_or_name or "").lower()
             if name == "*":
+                cols.hide()
                 continue
             if not name:
                 # An unaliased expression still produces a column (BigQuery
                 # calls it f0_), and a scalar subquery's only column is usually
                 # one: (SELECT SUM(x.value) FROM UNNEST(...) x).
                 name = f"f{i}_"
-            val = self.projection(proj, scope)
+            cols.add(name, proj)
+            with self.holding(scope, name):
+                val = self.projection(proj, scope)
             out[name] = merge_shapes(out.get(name), val) if name in out else val
+        if split:
+            self.held[id(scope)].kinds = cols.kinds
+        with self.holding(scope, ROWS):
+            self.clauses(scope, out, cols, split)
+        return out
 
-        # columns used anywhere else in the select (WHERE, JOIN, GROUP BY,
-        # ORDER BY, a named WINDOW, and inside subqueries) still count as touched
+    def _union_outputs(self, scope):
+        """BigQuery lines branches up by position, but a star over a table only
+        yields the columns known to carry a metric, so positions do not survive
+        it. A column with the same name in both branches is matched by name; the
+        rest by position. A held union takes each branch's holds onto the
+        column they line up with.
+
+        Summing a UNION ALL's column sums each branch's, so what a branch
+        groups by stays apart from the rows, and a column's kind is the one
+        every grouping branch gives the columns lined up with it (see
+        union_kinds())."""
+        branches = [self.outputs(b) for b in scope.union_scopes]
+        held = self.is_held(scope)
+        lined = []  # (branch, its column, the union's column it lines up with)
+
+        def lift(branch, name, target):
+            if held:
+                self.lift(branch, name, scope, target)
+                lined.append((branch, name, target))
+
+        union = isinstance(scope.expression, exp.Union)
+        # EXCEPT and INTERSECT compare whole rows, and so does UNION DISTINCT:
+        # every column decides which rows there are
+        whole_rows = not union or bool(scope.expression.args.get("distinct"))
+        if held:
+            for b in scope.union_scopes:
+                self.lift(b, ROWS, scope, ROWS)
+                self.lift(b, GROUPING, scope, ROWS if whole_rows else GROUPING)
+        if not union:
+            # EXCEPT and INTERSECT return the left branch's rows; the right
+            # one only decides which, so its metrics are filters
+            for name in branches[0]:
+                lift(scope.union_scopes[0], name, ROWS if whole_rows else name)
+            for b, br in zip(scope.union_scopes[1:], branches[1:]):
+                for name in br:
+                    lift(b, name, ROWS)
+            return dict(branches[0])
+        names = list(branches[0])
+        merged = {n: branches[0][n] for n in names}
+        for name in names:
+            lift(scope.union_scopes[0], name, ROWS if whole_rows else name)
+        for b, br in zip(scope.union_scopes[1:], branches[1:]):
+            for i, (name, val) in enumerate(br.items()):
+                if name in merged:
+                    target = name
+                    merged[name] = merge_shapes(merged[name], val)
+                elif i < len(names) and names[i] not in br:
+                    target = names[i]
+                    merged[target] = merge_shapes(merged[target], val)
+                else:
+                    # The first branch may not list it at all: a star over
+                    # a table nothing builds yields no columns, as in
+                    # telemetry.events_v1, whose first branch reads the old
+                    # parquet-era events table.
+                    target = name
+                    merged[name] = val
+                lift(b, name, ROWS if whole_rows else target)
+        if held and not whole_rows:
+            self.held[id(scope)].kinds = self.union_kinds(scope, lined)
+        return merged
+
+    def union_kinds(self, scope, lined):
+        """{union column: column_kind()} from the branches lined up in lined.
+        Only branches that hold a GROUPING decide it; a column one of them
+        gives no kind, or a different kind than another, has none."""
+        branch_holds = {id(b): self.holds_of(b) for b in scope.union_scopes}
+        grouping = {i for i, h in branch_holds.items() if h is not None and h.grouping}
+        seen = collections.defaultdict(set)  # union column -> kinds its branches give
+        covered = collections.defaultdict(set)  # union column -> ids of those branches
+        for b, name, target in lined:
+            if id(b) in grouping:
+                seen[target].add(branch_holds[id(b)].kinds.get(name))
+                covered[target].add(id(b))
+        return {
+            t: next(iter(ks)) if len(ks) == 1 and covered[t] == grouping else None
+            for t, ks in seen.items()
+        }
+
+    def clauses(self, scope, out, cols, split):
+        """Columns used anywhere else in the select (WHERE, JOIN, GROUP BY,
+        ORDER BY, a named WINDOW, and inside subqueries) still count as
+        touched. In a held scope, what decides the rows by a SELECT column
+        (GROUP BY, HAVING, QUALIFY or ORDER BY naming it or its position,
+        DISTINCT over all of them) counts that column's holds here.
+
+        With split, a reader adding the groups back up sees the same results
+        whatever they are (see regroups()), so what GROUP BY touches is held
+        under GROUPING, for the readers that do not: a metric_definitions_*
+        derived table groups by each of its dimensions, and a tile summing dau
+        over a few of them gets the same totals whatever the rest are.
+
+        out is the select's output and cols its columns (SelectColumns), which
+        say which of them a GROUP BY or ORDER BY names."""
+        select = scope.expression
+        held = self.is_held(scope)
+        self.read_rows(scope)
+        grouped = set()  # the SELECT columns GROUP BY names
+        ordered = set()  # those HAVING, QUALIFY and ORDER BY name
         for clause in ("where", "joins", "group", "having", "qualify", "order", "windows"):
             arg = select.args.get(clause)
+            if arg is None:
+                continue
+            into = grouped if clause == "group" else ordered
             nodes = arg if isinstance(arg, list) else [arg]
-            if clause == "order" and arg is not None:
-                # ORDER BY total means the SELECT's total, read above, as in
-                # GROUP BY
-                nodes = [
-                    o.this
-                    for o in arg.expressions
-                    if not (
-                        isinstance(o.this, exp.Column)
-                        and not o.this.table
-                        and o.this.name.lower() in out
-                    )
-                ]
-            if clause == "group" and arg is not None:
-                # GROUP BY install_source means the SELECT's install_source
-                # when there is one, even if a FROM table has a column of that
-                # name; the alias's expression was read above
-                nodes = [
-                    n
-                    for n in arg.expressions
-                    if not (isinstance(n, exp.Column) and not n.table and n.name.lower() in out)
-                ]
-                for k, v in arg.args.items():  # ROLLUP, CUBE, GROUPING SETS
-                    if k != "expressions" and isinstance(v, (exp.Expression, list)):
-                        nodes += v if isinstance(v, list) else [v]
+            if clause in ("group", "order"):
+                # a column's own expression was read with the SELECT list, so
+                # only what is not one is left to read
+                named, nodes = cols.named_by(arg, grouping=clause == "group")
+                into |= named
+            if held and clause in ("group", "having", "qualify", "order"):
+                # HAVING s > 0, QUALIFY ... OVER (ORDER BY s), ROLLUP(d) and
+                # ORDER BY s + 1 can name a SELECT column too
+                for node in nodes:
+                    into |= cols.mentioned(node)
             for node in nodes:
-                if node is not None:
+                if clause == "group" and split:
+                    with self.holding(scope, GROUPING):
+                        self.shape(node, scope)
+                else:
                     self.shape(node, scope)
-        # JOIN ... USING (client_id) reads the column on both sides, and its
-        # names are bare identifiers rather than columns, so they are looked up
-        # in every source here; an unqualified client_id in the SELECT list
-        # resolves to only one of them.
-        for j in select.args.get("joins") or []:
+
+        def touches(name, named):
+            """What column name held. One a star forwards from a stored table
+            is named where a clause names it, as its expression never was."""
+            got = Leaf()
+            if held:
+                merge_into(got, self.held[id(scope)].get(name))
+            if named and name in cols.bare:
+                merge_into(got, referenced(out[name], name))
+            return got
+
+        # What a split GROUP BY names waits under GROUPING; what any other
+        # clause names decides the rows. DISTINCT is over every column and
+        # names none.
+        deciding = ordered if split else ordered | grouped
+        distinct = set(out) if select.args.get("distinct") else set()
+        for name in distinct - deciding:
+            merge_into(self.touched, touches(name, False))
+        for name in deciding:
+            merge_into(self.touched, touches(name, True))
+        if split:
+            for name in grouped:
+                self.held[id(scope)].add(GROUPING, touches(name, True))
+        self.join_using(scope)
+
+    def join_using(self, scope):
+        """JOIN ... USING (client_id) reads the column on both sides, and its
+        names are bare identifiers rather than columns, so they are looked up
+        in every source here; an unqualified client_id in the SELECT list
+        resolves to only one of them."""
+        for j in scope.expression.args.get("joins") or []:
             for ident in j.args.get("using") or []:
                 name = (ident.name or "").lower()
                 for _, src in self.selected(scope):
                     got = access(self.source_shape(src, scope), [name])
+                    self.read_column(src, name)
                     if got:
                         merge_into(self.touched, referenced(got, name))
-        return out
 
     def projection(self, proj, scope):
         """The shape of one SELECT item, keeping a struct a function rebuilds.
@@ -1061,18 +1496,25 @@ class Resolver:
         parts = path_parts(first)
         if not parts or parts[-1] != proj.alias.lower():
             return value
-        inner = self.lookup(parts, scope)
+        inner = self.lookup(parts, scope, first)
         if isinstance(inner, dict) and not isinstance(inner, Leaf) and inner:
             return {
                 k: mark(v, transformed=True) if isinstance(v, Leaf) else v for k, v in inner.items()
             }
         return value
 
-    def expand_star(self, proj, star, scope, out):
+    def star_fields(self, proj, scope):
+        """(fields, origin, complete) for the star proj: the shape of each
+        column it selects before EXCEPT and REPLACE, or None when they are not
+        known; the source each is forwarded from; and whether they are every
+        column the sources have, so that positions after the star are known.
+        A table's shape lists only the columns that carry a metric; a CTE's or
+        subquery's lists them all."""
+        origin = {}
+        complete = True
         if isinstance(proj, exp.Dot):
             fields = self.struct_value(proj.this, scope)
-            if not isinstance(fields, dict) or isinstance(fields, Leaf):
-                return
+            complete = False
         elif isinstance(proj, exp.Column) and proj.table:
             parts = path_parts(proj, drop_star=True)
             lowered = {k.lower(): v for k, v in scope.sources.items()}
@@ -1081,28 +1523,52 @@ class Resolver:
                 if isinstance(src, exp.Table):
                     self.star_tables.add(norm_table(src, self.project))
                 fields = self.source_shape(src, scope)
+                complete = self.lists_every_column(src)
+                origin = dict.fromkeys(fields, src)
             else:
                 fields = self.lookup(parts, scope) if parts else {}
+                complete = False
         else:
             fields = {}
             for alias, src in self.selected(scope):
                 if isinstance(src, exp.Table):
                     self.star_tables.add(norm_table(src, self.project))
                 s = self.source_shape(src, scope)
+                complete = complete and self.lists_every_column(src)
                 if isinstance(s, Leaf):
                     fields[(alias or "").lower()] = s
+                    complete = False
                 elif isinstance(s, dict):
                     for k, v in s.items():
-                        fields.setdefault(k, v)
-        if isinstance(fields, Leaf):
+                        if k not in fields:
+                            fields[k] = v
+                            origin[k] = src
+        if not isinstance(fields, dict) or isinstance(fields, Leaf):
+            return None, {}, False
+        return fields, origin, complete
+
+    def expand_star(self, proj, star, scope, out, cols):
+        """Add what a star selects to out, and its columns to cols. One it
+        forwards from a stored table, which holds nothing, goes in cols.bare.
+
+        In a held scope each forwarded column holds what the source's column
+        held, and a REPLACE column what its own expression touches."""
+        fields, origin, complete = self.star_fields(proj, scope)
+        if not complete:
+            cols.hide()
+        if fields is None:
             return
         excluded = {
             e.name.lower() for e in (star.args.get("except_") or star.args.get("except") or [])
         }
+        held = self.is_held(scope)
+        replacing = {
+            r.alias.lower(): r for r in star.args.get("replace") or [] if isinstance(r, exp.Alias)
+        }
         replaced = {}
-        for r in star.args.get("replace") or []:
-            if isinstance(r, exp.Alias):
-                replaced[r.alias.lower()] = self.projection(r, scope)
+        for name, r in replacing.items():
+            with self.holding(scope, name):
+                replaced[name] = self.projection(r, scope)
         for k, v in fields.items():
             if k in excluded:
                 continue
@@ -1110,10 +1576,28 @@ class Resolver:
             # recorded in touched below; the values themselves are as specific
             # as they were upstream, and downstream readers depend on that.
             out[k] = replaced[k] if k in replaced else v
+            cols.add(k, replacing.get(k))
+            src = origin.get(k)
+            if src is None or k in replaced:
+                continue
+            if isinstance(src, exp.Table) and self.holds_of(src) is None:
+                cols.bare.add(k)
+            if held:
+                self.lift(src, k, scope, k)
+            else:
+                self.read_column(src, k)
         merge_into(
             self.touched,
             mark(flatten({k: v for k, v in fields.items() if k not in excluded}), named=False),
         )
+
+    def lists_every_column(self, src):
+        """Whether src's shape has every column it outputs: a CTE's, a
+        subquery's or a temp table's does, a stored table's only those that
+        carry a metric."""
+        if isinstance(src, Scope):
+            return not isinstance(getattr(src, "expression", None), exp.Unnest)
+        return isinstance(src, exp.Table) and norm_table(src, self.project) in self.table_holds
 
 
 def is_string(node):
@@ -1671,49 +2155,59 @@ class Prelude(list):
     selects = []
 
 
-def resolve_script(prelude, tree, shapes, project, reads=None, all_selects=False):
+def resolve_script(
+    prelude, tree, shapes, project, reads=None, all_selects=False, hold_unread=False
+):
     """(outputs, touched, star_tables, unread), resolving temp tables in order
-    first. unread holds the exception type of each scope touch_all() could
-    not evaluate.
+    first. unread holds the exception type of each scope Resolver.touch_all()
+    could not evaluate.
 
     reads, if given, collects every table id the resolver looked up. With
     all_selects the SELECTs before the last statement are read too and their
     outputs merged in, as for a Redash query, which runs every statement. A
     bigquery-etl table gets only the last one's output, so it leaves them out.
+
+    With hold_unread, a column a CTE, derived table or temp table names counts
+    as touched only if something reads it (see Resolver.is_held), for Looker,
+    where a tile's SQL holds its explore's whole derived table. Otherwise
+    everything named counts, since dropping a column breaks the query that
+    names it.
     """
     tables = collections.ChainMap({}, shapes)
     touched = Leaf()
     stars = set()
     unread = []
-    for name, sel in prelude:
+    udfs = {**persistent_udfs(), **getattr(prelude, "udfs", {})}
+    table_holds = {}
+
+    def run(sel, temp=None):
+        """The outputs of one statement, or None when it has no scope. temp
+        names the temp table it builds."""
         root = build_scope(sel)
         if root is None:
-            continue
-        r = Resolver(tables, project, reads, {**persistent_udfs(), **getattr(prelude, "udfs", {})})
-        tables.maps[0][name] = r.outputs(root)
-        unread += touch_all(r, root)
+            return None
+        r = Resolver(tables, project, reads, udfs, hold_unread, table_holds)
+        out, failed = r.resolve(root, temp)
+        unread.extend(failed)
         merge_into(touched, r.touched)
-        stars |= r.star_tables
+        stars.update(r.star_tables)
+        return out
+
+    for name, sel in prelude:
+        out = run(sel, temp=name)
+        if out is not None:
+            tables.maps[0][name] = out
     extra = []
     for sel in getattr(prelude, "selects", []) if all_selects else []:
-        root = build_scope(sel)
-        if root is None:
-            continue
-        r = Resolver(tables, project, reads, {**persistent_udfs(), **getattr(prelude, "udfs", {})})
-        extra.append(r.outputs(root))
-        unread += touch_all(r, root)
-        merge_into(touched, r.touched)
-        stars |= r.star_tables
-    root = build_scope(tree)
-    if root is None:
+        out = run(sel)
+        if out is not None:
+            extra.append(out)
+    out = run(tree)
+    if out is None:
         return {}, touched, stars, unread
-    r = Resolver(tables, project, reads, {**persistent_udfs(), **getattr(prelude, "udfs", {})})
-    out = r.outputs(root)
-    unread += touch_all(r, root)
-    merge_into(touched, r.touched)
     for e in extra:
         out = merge_shapes(e, out)
-    return out, touched, stars | r.star_tables, unread
+    return out, touched, stars, unread
 
 
 def shapes_from_tables():
@@ -1811,7 +2305,7 @@ def resolver_digest():
     resolver's code, sqlglot, and bigquery-etl's persistent UDFs."""
     h = hashlib.sha256(sqlglot.__version__.encode())
     here = pathlib.Path(__file__).parent
-    for name in ("lineage.py", "redash.py"):
+    for name in ("lineage.py", "grouping.py", "redash.py"):
         h.update((here / name).read_bytes())
     for f in sorted(SQL_ROOT.glob("*/*/*/udf.sql")):
         h.update(str(f.relative_to(SQL_ROOT)).encode())
@@ -2099,33 +2593,13 @@ def narrow(path, leaf, leaves):
 
 
 def partial_note(unread):
-    """The note for a resolved query: ok, or how many scopes touch_all() could
-    not read, since a metric named only in one of those is missing."""
+    """The note for a resolved query: ok, or how many scopes
+    Resolver.touch_all() could not read, since a metric named only in one of
+    those is missing."""
     if not unread:
         return "ok"
     kinds = ", ".join(sorted(set(unread)))
     return f"partial: {len(unread)} scopes unread ({kinds})"
-
-
-def touch_all(r, root):
-    """Evaluate every scope, including ones the final SELECT never reaches.
-
-    A metric named in a CTE that the output reads only through a construct the
-    resolver cannot follow should still count as named, as a filter at worst,
-    rather than disappear. Scopes already evaluated are memoized, so this costs
-    little.
-
-    Returns the exception type of each scope that could not be evaluated, so
-    the caller can say the result is partial rather than ok.
-    """
-    unread = []
-    for sc in root.traverse():
-        if isinstance(sc.expression, (exp.Select, exp.SetOperation)):
-            try:
-                r.outputs(sc)
-            except Exception as e:
-                unread.append(type(e).__name__)
-    return unread
 
 
 def resolve_events_in(shape, events):

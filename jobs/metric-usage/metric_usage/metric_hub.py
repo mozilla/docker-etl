@@ -75,7 +75,7 @@ EXPERIMENTER = "https://experimenter.services.mozilla.com/nimbus/{slug}/summary"
 OPMON_DASHBOARD = "https://mozilla.cloud.looker.com/dashboards/operational_monitoring::{slug}"
 # where an unqualified dataset.table in metric-hub SQL lives
 PROJECT = "mozdata"
-RESOLVED_VERSION = 1
+RESOLVED_VERSION = 2
 
 
 def tool_configs(hub):
@@ -204,7 +204,7 @@ def contexts_for(hub, platform, *first):
 
 def snapshot():
     return "|".join(
-        [str(RESOLVED_VERSION)]
+        [str(RESOLVED_VERSION), R.L.resolver_digest()]
         + [str(client().get_table(dest_table(t)).modified) for t in ("metrics", "carries")]
     )
 
