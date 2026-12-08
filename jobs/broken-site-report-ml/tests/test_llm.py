@@ -8,6 +8,7 @@ from broken_site_report_ml import main as job
 # If the request changes, bump LLM_PROMPT_VERSION and add its fingerprint here.
 REQUEST_FINGERPRINTS = {
     "v1": "bee30d3dfccec6f17d967073bd5e79558db6e0817c4dfdc13ef5271796162c5c",
+    "v2": "0dc6c0a6de1978e14547cdf0f05f6c0a24f8a0f353b5ebd63f5b67c2cbd74bdc",
 }
 
 DATASET = "test_dataset"
@@ -15,10 +16,13 @@ PREDICTIONS_TABLE = f"{DATASET}.llm_predictions"
 RUNS_TABLE = f"{DATASET}.llm_classification_runs"
 
 
-def gemini_result(uuid, category="valid_vague", status="", age_minutes=10):
+def gemini_result(
+    uuid, category="valid_vague", status="", age_minutes=10, harmful_site=False
+):
     return {
         "uuid": uuid,
         "category": category,
+        "harmful_site": harmful_site,
         "status": status,
         "age_minutes": age_minutes,
     }
@@ -37,7 +41,10 @@ class TestLlmConfig(TestCase):
 
     def test_every_category_has_a_score(self):
         categories = {name for name, _ in job.LLM_CATEGORIES}
-        self.assertEqual(set(job.LLM_SCORES), categories | {job.LLM_UNCLASSIFIED})
+        self.assertEqual(
+            set(job.LLM_SCORES),
+            categories | {job.LLM_HARMFUL_SITE, job.LLM_UNCLASSIFIED},
+        )
 
     def test_scores_sit_on_the_intended_side_of_each_dashboard_threshold(self):
         # (clustered: > 0.03, on spikes page: > 0.10, counts as valid: > 0.5,
@@ -47,6 +54,7 @@ class TestLlmConfig(TestCase):
             "valid_vague": (True, True, True, False),
             job.LLM_UNCLASSIFIED: (True, True, True, False),
             "invalid_unrelated": (True, False, False, False),
+            job.LLM_HARMFUL_SITE: (True, False, False, False),
             "invalid_meaningless": (False, False, False, False),
             "invalid_spam_abuse": (False, False, False, False),
         }
@@ -114,6 +122,22 @@ class TestClassifyWithLlm(TestCase):
             ],
         )
         self.assert_run(written[RUNS_TABLE][0], True, 2, 2, 0)
+
+    def test_harmful_site_answer_only_renames_invalid_unrelated(
+        self, mock_get, mock_append
+    ):
+        mock_get.return_value = [
+            gemini_result("a", "invalid_unrelated", harmful_site=True),
+            gemini_result("b", "invalid_unrelated"),
+            gemini_result("c", "valid_specific", harmful_site=True),
+        ]
+
+        job.classify_with_llm(Mock(), DATASET, 20)
+
+        self.assertEqual(
+            [r["category"] for r in self.written(mock_append)[PREDICTIONS_TABLE]],
+            [job.LLM_HARMFUL_SITE, "invalid_unrelated", "valid_specific"],
+        )
 
     def test_records_a_run_when_there_is_nothing_to_do(self, mock_get, mock_append):
         mock_get.return_value = []
