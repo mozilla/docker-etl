@@ -14,11 +14,12 @@ Reading order is this file, then the modules it calls into:
 The entry point is main.py, which parses the arguments Airflow passes and calls `run_daily_job`
 here.
 
-The job analyses Firefox Desktop experiments only and recomputes every result on each run. Each
-experiment's metrics are the list the Experimenter mirror resolves for it (`discovery.py`), computed
-from their metric-hub `nimbus/` definitions (`metrics.py`). Every experiment also gets its own
-selected shared segments the same way (`segments.py`), broken down alongside `all_enrolled`, which
-every experiment gets regardless of what else resolved.
+The job analyses one app's experiments per run, chosen by `--app` (default `firefox_desktop`), and
+recomputes every result on each run. Each experiment's metrics are the list the Experimenter mirror
+resolves for it (`discovery.py`), computed from their metric-hub `nimbus/` definitions
+(`metrics.py`). Every experiment also gets its own selected shared segments the same way
+(`segments.py`), broken down alongside `all_enrolled`, which every experiment gets regardless of
+what else resolved.
 """
 
 import contextlib
@@ -56,6 +57,7 @@ DEFAULT_BILLING_PROJECT = "moz-fx-data-experiments"
 
 def run_daily_job(
     as_of,
+    app=discovery.DEFAULT_APP_NAME,
     only_slugs=None,
     limit=None,
     validate_only=False,
@@ -64,7 +66,7 @@ def run_daily_job(
     outputs=None,
     billing_project=DEFAULT_BILLING_PROJECT,
 ):
-    """Analyse every discoverable experiment for one run date.
+    """Analyse every discoverable experiment for one app, for one run date.
 
     The expensive part is a handful of queries for the whole run rather than a handful per
     experiment: one cohort scan, then one per source per analysis unit, each grouped by slug. Every
@@ -88,18 +90,18 @@ def run_daily_job(
     storage_client = storage.Client()
     with collecting_run_log(as_of, client, outputs, write_tables) as run_log:
         experiments, skipped = discovery.discover(
-            client, as_of, limit=limit, only_slugs=only_slugs
+            client, as_of, app=app, limit=limit, only_slugs=only_slugs
         )
-        report_selection(experiments, skipped, as_of)
+        report_selection(experiments, skipped, as_of, app)
         if write_blobs:
             publish_refusals(storage_client, as_of, skipped, run_log, outputs, workers)
         if not experiments:
             return []
 
         configs = load_metric_hub()
-        metrics_by_slug, resolved_metrics, sources = resolve_run_metrics(experiments, configs)
+        metrics_by_slug, resolved_metrics, sources = resolve_run_metrics(experiments, configs, app)
         segment_names_by_slug, resolved_segments, segment_sources = resolve_run_segments(
-            experiments, configs
+            experiments, configs, app
         )
         windows_by_slug = {
             experiment.slug: run_windows(experiment, as_of, metrics_by_slug[experiment.slug])
@@ -359,7 +361,7 @@ def writes_blobs(validate_only, sample_percent, outputs):
     return sample_percent is None or outputs.local_blob_dir is not None
 
 
-def resolve_run_metrics(experiments, configs):
+def resolve_run_metrics(experiments, configs, app=discovery.DEFAULT_APP_NAME):
     """Resolve the whole run's metrics from metric-hub, once, from every experiment's own names.
 
     Returns each experiment's own metric list (for `run_windows`, the statistics and the blob), the
@@ -370,7 +372,7 @@ def resolve_run_metrics(experiments, configs):
     against every experiment that asked for it rather than failing the run or that experiment.
     """
     requested = {name for experiment in experiments for name in experiment.metric_names}
-    plan = build_aggregation_plan(configs, requested)
+    plan = build_aggregation_plan(configs, requested, app)
     resolved_metrics, unresolved_metrics = split_resolved_metrics(plan)
     metrics_by_slug = {}
     for experiment in experiments:
@@ -386,7 +388,7 @@ def resolve_run_metrics(experiments, configs):
     return metrics_by_slug, resolved_metrics, plan.sources
 
 
-def resolve_run_segments(experiments, configs):
+def resolve_run_segments(experiments, configs, app=discovery.DEFAULT_APP_NAME):
     """Resolve the whole run's segments from metric-hub, once, from every experiment's own names.
 
     Mirrors `resolve_run_metrics`. Returns each experiment's own resolved segment NAMES (never
@@ -397,7 +399,7 @@ def resolve_run_segments(experiments, configs):
     """
     requested = {name for experiment in experiments for name in experiment.segment_names}
     sources, resolved_segments, unresolved_segments = segments.build_segment_plan(
-        configs, requested
+        configs, requested, app
     )
     segment_names_by_slug = {}
     for experiment in experiments:
@@ -689,14 +691,14 @@ def experiment_summary(experiment, results, error=None):
     )
 
 
-def report_selection(experiments, skipped, as_of):
+def report_selection(experiments, skipped, as_of, app=discovery.DEFAULT_APP_NAME):
     """Report which experiments the run will analyse, and why the others were skipped.
 
     A skip is a warning rather than progress: it is the run declining to analyse a recipe that is
     live, which someone reading the corpus later has to be able to find the reason for.
     """
     logger.info(
-        f"as_of {as_of}: {len(experiments)} experiments to analyse, {len(skipped)} skipped"
+        f"{app} as_of {as_of}: {len(experiments)} experiments to analyse, {len(skipped)} skipped"
     )
     for slug, why, _ in skipped:
         logger.warning(f"skipped {slug}: {why}", extra={"experiment_slug": slug})

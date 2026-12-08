@@ -24,6 +24,7 @@ from highwind.analysis import (
     run_daily_job,
     systemic_failure,
 )
+from highwind.discovery import DEFAULT_APP_NAME
 from highwind.output_writing import Outputs
 
 DEFAULT_WORKERS = 8
@@ -42,6 +43,15 @@ LOG_FORMAT = "%(levelname)-7s %(message)s"
     required=True,
     type=click.DateTime(formats=["%Y-%m-%d"]),
     help="Run date. Windows mature against this, and it is the partition written.",
+)
+@click.option(
+    "--app",
+    default=DEFAULT_APP_NAME,
+    show_default=True,
+    help=(
+        "App to analyse. Experiments are discovered for this app alone, and their metrics and "
+        "segments are resolved against its own metric-hub nimbus/ definitions."
+    ),
 )
 @click.option(
     "--workers",
@@ -113,6 +123,7 @@ LOG_FORMAT = "%(levelname)-7s %(message)s"
 )
 def main(
     run_date,
+    app,
     workers,
     slugs,
     limit,
@@ -122,10 +133,11 @@ def main(
     sample_percent,
     billing_project,
 ):
-    """Analyse every live Firefox Desktop experiment for the run date."""
+    """Analyse every live experiment for the given app and run date."""
     configure_logging()
     summaries = run_daily_job(
         as_of=run_date.date(),
+        app=app,
         only_slugs=list(slugs) or None,
         limit=limit,
         validate_only=validate_sql,

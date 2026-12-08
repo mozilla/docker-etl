@@ -1,6 +1,6 @@
 # Highwind experiment analysis
 
-Covariate-adjusted sequential analysis of every live Firefox Desktop Nimbus experiment. Per-branch
+Covariate-adjusted sequential analysis of every live Nimbus experiment for one app per run. Per-branch
 sufficient statistics are aggregated in BigQuery and turned into confidence intervals with
 [gbstats](https://github.com/growthbook/growthbook/tree/main/packages/stats), so no per-client row
 leaves the warehouse.
@@ -92,6 +92,7 @@ gcloud auth application-default login
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--date` | required | Run date. Windows mature against it, and it is the partition written |
+| `--app` | `firefox_desktop` | App to analyse. Experiments, metrics and segments are all resolved for it alone |
 | `--workers` | 8 | Experiments whose statistics are computed concurrently |
 | `--slug` | every experiment | Analyse only this one. Repeat the flag for several |
 | `--limit` | no limit | Analyse only the first N, shortest-running first |
@@ -146,7 +147,8 @@ carries no interval, so an inferred schema would vary with the day's mix of stat
 
 ## Proof-of-concept scope
 
-- Firefox Desktop only.
+- One app per run, `firefox_desktop` by default; only `firefox_desktop` has an analysis unit
+  resolved today, so another app's recipes are discovered but skipped.
 - Each experiment's own metric set, read off the Experimenter mirror and resolved against
   metric-hub's `nimbus/` definitions; a name with no `nimbus/` definition, or whose windows Highwind
   cannot express, is reported rather than computed.

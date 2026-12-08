@@ -254,6 +254,14 @@ def test_a_refused_recipe_is_recorded_against_its_slug_with_the_reason(caplog):
     assert "reference=None" in refusals[0]["message"]
 
 
+def test_report_selection_names_the_app_being_analysed(caplog):
+    caplog.set_level(logging.INFO)
+
+    analysis.report_selection([EXPERIMENT], [], AS_OF, app="fenix")
+
+    assert "fenix" in caplog.text
+
+
 def test_an_experiment_that_fails_outright_is_recorded_against_its_slug():
     # It produces no results row of its own to carry an error on, unlike a cell that failed, so the
     # log is the only place its failure can be found.

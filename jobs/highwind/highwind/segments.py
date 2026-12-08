@@ -14,7 +14,6 @@ from dataclasses import dataclass
 from metric_config_parser.segment_plan import segment_plan
 
 from . import discovery
-from .metrics import APP_NAME
 
 NOT_RESOLVED_REASON = "no nimbus/ segment definition for this app"
 ALL_ENROLLED_RESERVED_REASON = (
@@ -57,7 +56,7 @@ class UnresolvedSegment:
     reason: str
 
 
-def build_segment_plan(configs, segment_names):
+def build_segment_plan(configs, segment_names, app=discovery.DEFAULT_APP_NAME):
     """Resolve one run's segment names against metric-hub, once, for every experiment's own names.
 
     Returns `(sources, segments, unresolved)`: `sources` keyed by metric-hub source name,
@@ -65,7 +64,7 @@ def build_segment_plan(configs, segment_names):
     `segment_plan()` could not resolve.
     """
     names = sorted(set(segment_names))
-    plan = segment_plan(configs, APP_NAME, names)
+    plan = segment_plan(configs, app, names)
     sources = {
         name: SegmentSource(
             name=source.data_source,
