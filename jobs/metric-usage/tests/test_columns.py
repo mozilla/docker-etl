@@ -1,5 +1,7 @@
 """Column lineage: where a metric ends up and whether the query named it."""
 
+import pytest
+
 from harness import resolve, table
 
 METRICS = table(
@@ -42,6 +44,27 @@ def test_star_forwards_every_column_in_bulk():
     assert r.uses["a.count"].role == "output"
     assert not r.uses["a.count"].named
     assert r.stars == {METRICS[0]}
+
+
+FLAT = table("app.flat_v1", {"a_count": "a.count", "c_name": "c.name"})
+FLAT_TBL = "`moz-fx-data-shared-prod.app.flat_v1`"
+
+
+def test_distinct_star_names_nothing():
+    # DISTINCT compares every column without naming any
+    r = resolve(f"SELECT DISTINCT * FROM {FLAT_TBL}", FLAT)
+    assert not r.uses["c.name"].named
+    assert not r.uses["a.count"].named
+    r = resolve(f"WITH a AS (SELECT DISTINCT * FROM {FLAT_TBL}) SELECT a.c_name FROM a", FLAT)
+    assert "a.count" not in r.uses
+
+
+@pytest.mark.parametrize("by", ["GROUP BY c_name", "GROUP BY 1", "ORDER BY c_name"])
+def test_star_column_a_clause_names_is_named(by):
+    # the star's own touches are not named, and the clause names the column
+    agg = ", SUM(a_count) AS n" if by.startswith("GROUP") else ""
+    r = resolve(f"SELECT * EXCEPT (a_count){agg} FROM {FLAT_TBL} {by}", FLAT)
+    assert r.uses["c.name"].named
 
 
 def test_bulk_read_then_dropped_is_not_a_use():
@@ -108,6 +131,95 @@ def test_unnest_element_fields():
     )
     assert set(r.carried("v")) == {"item.value"}
     assert r.uses["item.value"].named
+
+
+# A labeled counter as stable_shapes() builds it: one leaf at the column, with
+# nothing under it for the key and value of each element
+LABELED = table(
+    "app_stable.metrics_v1",
+    {
+        "metrics.labeled_counter.l_hits": "l.hits",
+        "metrics.string_list.u_urls": "u.urls",
+        "metrics.counter.a_count": "a.count",
+    },
+)
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "(SELECT SUM(value) FROM UNNEST(metrics.labeled_counter.l_hits))",
+        "(SELECT SUM(value) FROM UNNEST(metrics.labeled_counter.l_hits) WHERE key = 'k')",
+        "(SELECT SUM(h.value) FROM UNNEST(metrics.labeled_counter.l_hits) AS h)",
+        "(SELECT SUM(h.value) FROM UNNEST(metrics.labeled_counter.l_hits) AS h WHERE h.key = 'k')",
+    ],
+)
+def test_unnest_element_fields_bare_or_aliased(expr):
+    # an unaliased UNNEST of an array of structs gives its fields as bare
+    # columns, so value is the element's, as h.value is with an alias
+    r = resolve(f"SELECT {expr} AS hits FROM {TBL}", LABELED)
+    assert set(r.carried("hits")) == {"l.hits"}
+    assert r.carried("hits")["l.hits"].transformed
+    assert r.uses["l.hits"].role == "output"
+
+
+def test_other_bare_names_are_not_the_unnest_element():
+    # a FROM table's columns that carry nothing are not in its shape, so only
+    # key and value may be taken as the element's
+    r = resolve(
+        f"SELECT submission_date, value FROM {TBL}, UNNEST(metrics.labeled_counter.l_hits)",
+        LABELED,
+    )
+    assert r.carried("submission_date") == {}
+    assert set(r.carried("value")) == {"l.hits"}
+
+
+def test_scalar_array_element_has_no_key():
+    # a string_list's elements are strings, so a bare key is the FROM table's
+    r = resolve(f"SELECT key FROM {TBL} CROSS JOIN UNNEST(metrics.string_list.u_urls)", LABELED)
+    assert r.carried("key") == {}
+
+
+@pytest.mark.parametrize(
+    "array",
+    [
+        "SPLIT(CAST(metrics.counter.a_count AS STRING), ',')",
+        "REGEXP_EXTRACT_ALL(CAST(metrics.counter.a_count AS STRING), r'\\d')",
+        "GENERATE_ARRAY(0, metrics.counter.a_count)",
+        "[metrics.counter.a_count, 1]",
+    ],
+)
+@pytest.mark.parametrize("field", ["key", "value"])
+def test_element_of_a_built_scalar_array_has_no_key_or_value(array, field):
+    # the array only multiplies the rows, so a bare key or value is the FROM
+    # table's, and the metric behind the array is a filter
+    r = resolve(f"SELECT {field} FROM {TBL} CROSS JOIN UNNEST({array})", LABELED)
+    assert r.carried(field) == {}
+    assert r.uses["a.count"].role == "filter"
+
+
+def test_a_source_with_the_column_beats_the_unnest_element():
+    r = resolve(
+        f"""
+        WITH c AS (SELECT metrics.counter.a_count AS value FROM {TBL})
+        SELECT value FROM {TBL} CROSS JOIN UNNEST(metrics.labeled_counter.l_hits) AS u, c""",
+        LABELED,
+    )
+    assert set(r.carried("value")) == {"a.count"}
+
+
+def test_unnest_bare_field_through_a_cte_reaches_output():
+    r = resolve(
+        f"""
+        WITH base AS (
+          SELECT (SELECT SUM(value) FROM UNNEST(metrics.labeled_counter.l_hits)) AS hits
+          FROM {TBL})
+        SELECT COUNTIF(hits > 0) AS with_hits, AVG(hits) AS mean_hits FROM base""",
+        LABELED,
+    )
+    assert set(r.carried("with_hits")) == {"l.hits"}
+    assert set(r.carried("mean_hits")) == {"l.hits"}
+    assert r.uses["l.hits"].role == "output"
 
 
 def test_union_lines_up_by_name_then_position():

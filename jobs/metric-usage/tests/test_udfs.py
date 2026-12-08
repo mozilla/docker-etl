@@ -54,6 +54,59 @@ def test_javascript_function_is_opaque():
     assert not r.uses["a.count"].named
 
 
+# Labeled counters as stable_shapes() builds them, one leaf at the column.
+# METRICS above puts leaves at key and value instead, which hid a bare
+# value in an unaliased UNNEST resolving to nothing.
+LABELED = table(
+    "app_stable.metrics_v1",
+    {
+        "client_info.client_id": "client_id",
+        "metrics.labeled_counter.s_in_content": "s.in_content",
+        "metrics.labeled_counter.s_with_ads": "s.with_ads",
+    },
+)
+SUM_MAP_VALUES = """
+CREATE TEMP FUNCTION sum_map_values(map ARRAY<STRUCT<key STRING, value INT64>>)
+RETURNS INT64 AS (
+  (SELECT SUM(value) FROM UNNEST(map))
+);"""
+
+
+def test_temp_function_unnesting_its_argument_carries_it():
+    # fenix_derived.attributable_clients_v2 builds its search counts this way
+    r = resolve(
+        f"""{SUM_MAP_VALUES}
+        SELECT
+          client_info.client_id,
+          SUM(sum_map_values(metrics.labeled_counter.s_in_content)) AS searches,
+          SUM(sum_map_values(metrics.labeled_counter.s_with_ads)) AS searches_with_ads
+        FROM {TBL}
+        GROUP BY 1""",
+        LABELED,
+    )
+    assert set(r.carried("searches")) == {"s.in_content"}
+    assert set(r.carried("searches_with_ads")) == {"s.with_ads"}
+    assert r.uses["s.in_content"].role == "output"
+    assert r.uses["s.in_content"].transformed
+
+
+def test_reader_of_a_column_built_by_unnesting_gets_the_metric():
+    # once the column carries nothing, every query downstream of it is missed
+    t = resolve(
+        f"""{SUM_MAP_VALUES}
+        SELECT SUM(sum_map_values(metrics.labeled_counter.s_in_content)) AS searches
+        FROM {TBL}""",
+        LABELED,
+    ).shape_for("app_derived.attributable_clients_v2")
+    r = resolve(
+        "SELECT SUM(searches) AS s "
+        "FROM `moz-fx-data-shared-prod.app_derived.attributable_clients_v2`",
+        t,
+    )
+    assert set(r.carried("s")) == {"s.in_content"}
+    assert r.uses["s.in_content"].role == "output"
+
+
 def test_persistent_udf_with_unnest_in_body():
     r = resolve(
         f"SELECT mozfun.map.get_key(metrics.labeled_counter.x_errors, 'k') AS x FROM {TBL}", METRICS

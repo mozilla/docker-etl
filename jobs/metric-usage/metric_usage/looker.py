@@ -655,13 +655,19 @@ def resolve_group(sql):
 
     named maps a metric id to (role, hops, via, transformed). idents maps an
     output column to {app: [(kind, hops, via)]} for the event identity it holds.
+
+    A view's derived_table is a CTE in every query on its explore, naming all
+    of its columns, so only the columns this query reads count (hold_unread):
+    a tile is not credited with what the derived table carries for other
+    tiles. The explore is credited with all of them through the exposure
+    queries, which select every field.
     """
     prelude, tree, note = L.parse_script(sql)
     if tree is None:
         return {}, {}, note or "unparsed"
     try:
         out, touched, _, unread = L.resolve_script(
-            prelude, tree, _SHAPES, PROJECT, all_selects=True
+            prelude, tree, _SHAPES, PROJECT, all_selects=True, hold_unread=True
         )
     except Exception as e:
         return {}, {}, f"resolve failed: {type(e).__name__}"
@@ -699,14 +705,14 @@ def _work(item):
 
 # Bumped when what a cached result means changes. 2: metric ids are positions
 # in the inventory ordered by app and metric, which it was not before.
-RESOLVED_VERSION = 2
+RESOLVED_VERSION = 3
 
 
 def snapshot():
     """Identifies the lineage the shapes come from: resolved results are only
     reused while the metrics and carries tables are the ones they were made with."""
     return "|".join(
-        [str(RESOLVED_VERSION)]
+        [str(RESOLVED_VERSION), L.resolver_digest()]
         + [str(client().get_table(dest_table(t)).modified) for t in ("metrics", "carries")]
     )
 
