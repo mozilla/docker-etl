@@ -47,3 +47,18 @@ def test_alias_fall_through_skips_unnests():
     )
     assert took < LIMIT
     assert set(r.carried("id")) == {"client_id"}
+
+
+def test_wide_unpivot_is_linear():
+    # unpivoted() built the value column by copying it for every column, and
+    # every lookup through the UNPIVOT read each column again; the use counter
+    # aggregates unpivot about 3,000. Without the fix 16,000 took 8 seconds.
+    cols = {f"c{i}": f"m{i}" for i in range(16000)}
+    wide = table("app.wide_v1", cols)
+    r, took = timed(
+        "SELECT metric, value, value + 1 AS plus FROM `moz-fx-data-shared-prod.app.wide_v1` "
+        f"UNPIVOT(value FOR metric IN ({', '.join(cols)}))",
+        wide,
+    )
+    assert took < LIMIT
+    assert len(r.carried("value")) == 16000

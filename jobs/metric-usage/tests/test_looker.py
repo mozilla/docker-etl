@@ -177,6 +177,45 @@ def test_star_over_a_derived_table_reads_every_column(monkeypatch):
     }
 
 
+def test_unpivot_of_a_derived_table_reads_what_it_unpivots(monkeypatch):
+    # kpi.country_level_yoy_metrics: the CTE's dau, wau and mau become value
+    # rows, so a tile reading value reads all of them, and one reading only
+    # the metric name still depends on them (UNPIVOT drops NULL values)
+    base = f"""
+    WITH base AS (
+      SELECT submission_date, SUM(bookmark_open_users) AS b, SUM(hits) AS h,
+             SUM(save_prompt_update_sum_cc) AS s
+      FROM {USAGE_TBL} GROUP BY ALL),
+    m AS (SELECT * FROM base UNPIVOT(value FOR metric IN (b, h)))
+    """
+    both = {"bookmark.open": "output", "hits": "output"}
+    assert (
+        sql_refs(monkeypatch, base + "SELECT m.metric, SUM(m.value) AS v FROM m GROUP BY 1") == both
+    )
+    assert sql_refs(monkeypatch, base + "SELECT DISTINCT metric FROM m") == {
+        "bookmark.open": "filter",
+        "hits": "filter",
+    }
+
+
+def test_pivot_of_a_derived_table_reads_its_grouping_columns(monkeypatch):
+    # PIVOT groups by the columns it does not aggregate or split on, as a
+    # GROUP BY z would
+    pivot = (
+        f"SELECT p.x FROM (SELECT bookmark_open_users AS a, 'x' AS k, hits AS z "
+        f"FROM {USAGE_TBL}) PIVOT(SUM(a) FOR k IN ('x')) AS p"
+    )
+    group = (
+        f"SELECT SUM(a) AS x FROM (SELECT bookmark_open_users AS a, hits AS z "
+        f"FROM {USAGE_TBL}) GROUP BY z"
+    )
+    for derived in (pivot, group):
+        assert sql_refs(monkeypatch, f"WITH d AS ({derived}) SELECT d.x FROM d") == {
+            "bookmark.open": "output",
+            "hits": "filter",
+        }
+
+
 def test_join_using_reads_the_derived_column(monkeypatch):
     sql = f"""
     WITH a AS (SELECT bookmark_open_users AS b, save_prompt_update_sum_cc AS k FROM {USAGE_TBL}),

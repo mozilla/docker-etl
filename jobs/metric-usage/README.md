@@ -149,12 +149,31 @@ the parser with a plain text search on a hand-labelled sample, and
 `python -m metric_usage.check` scores it; both write only to `labels/`, which is
 not in git.
 
-## Scope
+## Known Limitations
+
+### Event extra keys
 
 Event extra keys are not matched: a query on an extra is credited to its event.
 
+### Unparseable SQL
+
 SQL that cannot be parsed falls back to matching names, which skips columns
 that carry five or more metrics.
+
+### Unpivots
+
+A query that unpivots metric columns into rows names each of them, but its
+value column holds all of them, and which one a row holds is data in the name
+column. A reader of the value column is credited with every one of them as bulk
+use, even when it filters the name column to one.
+
+The use counter aggregates (`fenix_derived.fenix_use_counters_v2` and
+`firefox_desktop_derived.firefox_desktop_use_counters_v2`) are built this way.
+Their readers, the use counter views and Looker's use counter explores and
+dashboards, read the copies in `mozilla-public-data`, which the job does not map
+to these tables, so none of them is credited with any use counter.
+
+### Unused intermediate columns
 
 A metric named in a query counts even where the query never reads the result,
 as in a CTE column nothing selects, since dropping the column breaks the query.
