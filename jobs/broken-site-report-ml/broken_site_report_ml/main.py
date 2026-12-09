@@ -8,13 +8,17 @@ import time
 from google.cloud import bigquery
 
 BUGBUG_HTTP_SERVER = "https://bugbug.moz.tools"
+BUGBUG_REQUEST_TIMEOUT_SECONDS = 60
 CLASSIFICATION_LABELS = {0: "valid", 1: "invalid"}
 
 
 def classification_http_request(url, reports):
     reports_list = list(reports.values())
     response = requests.post(
-        url, headers={"X-Api-Key": "docker-etl"}, json={"reports": reports_list}
+        url,
+        headers={"X-Api-Key": "docker-etl"},
+        json={"reports": reports_list},
+        timeout=BUGBUG_REQUEST_TIMEOUT_SECONDS,
     )
 
     response.raise_for_status()
@@ -356,26 +360,16 @@ def classify_with_bugbug(client, bq_dataset_id, reports):
         logging.info(f"Total processed reports count: {result_count}")
 
 
-def run_bugbug_pipeline(client, bq_dataset_id):
-    """Translate new reports and classify them with bugbug."""
-    reports, last_run_time = select_and_translate(client, bq_dataset_id)
-
-    if not reports:
-        logging.info(
-            f"No new reports with filled descriptions were found since {last_run_time}"
-        )
-        return
-
-    classify_with_bugbug(client, bq_dataset_id, reports)
-
-
-# Gemini classification via BigQuery AI.GENERATE, in shadow mode next to bugbug.
+# Gemini classification via BigQuery AI.GENERATE.
 # Any change to the request must bump LLM_PROMPT_VERSION (pinned in tests).
 
 LLM_ENDPOINT = "gemini-3.5-flash-lite"
 LLM_PROMPT_VERSION = "v2"
 LLM_MAX_COMMENT_CHARS = 2000
 LLM_LOOKBACK_DAYS = 30
+# A translation that arrives after the score never reaches the dashboard, so a
+# report waits this long for one before it is classified without it.
+LLM_TRANSLATION_WAIT_MINUTES = 30
 LLM_DEFAULT_MAX_REPORTS = 500
 LLM_QUERY_TIMEOUT_MS = 5 * 60 * 1000
 # Reports still failing after this are written as "unclassified", which the
@@ -426,7 +420,7 @@ LLM_HARMFUL_SITE = "invalid_harmful_site"
 # sit off the dashboard's thresholds (0.03, 0.10, 0.5, 0.60) and slider steps.
 LLM_SCORES = {
     "valid_specific": ("valid", 0.96),
-    "valid_vague": ("valid", 0.56),
+    "valid_vague": ("valid", 0.61),
     "invalid_unrelated": ("invalid", 0.92),
     LLM_HARMFUL_SITE: ("invalid", 0.92),
     "invalid_meaningless": ("invalid", 0.99),
@@ -577,10 +571,19 @@ def get_llm_classifications(client, bq_dataset_id, max_reports):
                 AS reports
                 LEFT JOIN `{bq_dataset_id}.{LLM_PREDICTIONS_TABLE}` AS predictions
                 ON reports.uuid = predictions.report_uuid
+                LEFT JOIN `{bq_dataset_id}.translations` AS translations
+                ON reports.uuid = translations.report_uuid
                 WHERE predictions.report_uuid IS NULL
                 AND reports.comments != ""
                 AND reports.reported_at >= DATETIME_SUB(
                     CURRENT_DATETIME(), INTERVAL {LLM_LOOKBACK_DAYS} DAY
+                )
+                AND (
+                    translations.report_uuid IS NOT NULL
+                    OR reports.reported_at < DATETIME_SUB(
+                        CURRENT_DATETIME(),
+                        INTERVAL {LLM_TRANSLATION_WAIT_MINUTES} MINUTE
+                    )
                 )
                 GROUP BY reports.uuid
                 ORDER BY reported_at DESC
@@ -740,21 +743,13 @@ def classify_with_llm(client, bq_dataset_id, max_reports=LLM_DEFAULT_MAX_REPORTS
     )
 
 
-def run_llm_shadow(client, bq_dataset_id, max_reports):
-    """Run the Gemini step without letting it affect the job's result."""
-    try:
-        classify_with_llm(client, bq_dataset_id, max_reports)
-    except Exception:
-        logging.exception("Gemini classification failed (shadow mode, ignored)")
-
-
 @click.command()
 @click.option("--bq_project_id", help="BigQuery project id", required=True)
 @click.option("--bq_dataset_id", help="BigQuery dataset id", required=True)
 @click.option(
     "--llm_only",
     is_flag=True,
-    help="Run only the Gemini classification step and let its errors through. "
+    help="Run only the Gemini classification step. "
     "For testing against a staging dataset.",
 )
 @click.option(
@@ -771,11 +766,18 @@ def main(bq_project_id, bq_dataset_id, llm_only, llm_max_reports):
         classify_with_llm(client, bq_dataset_id, llm_max_reports)
         return
 
+    reports, last_run_time = select_and_translate(client, bq_dataset_id)
+
+    if not reports:
+        logging.info(
+            f"No new reports with filled descriptions were found since {last_run_time}"
+        )
+
     try:
-        run_bugbug_pipeline(client, bq_dataset_id)
+        classify_with_llm(client, bq_dataset_id, llm_max_reports)
     finally:
-        # Shadow mode: runs even if bugbug fails and never affects the exit code.
-        run_llm_shadow(client, bq_dataset_id, llm_max_reports)
+        # The dashboard still reads bugbug, so it runs even when Gemini fails.
+        classify_with_bugbug(client, bq_dataset_id, reports)
 
 
 if __name__ == "__main__":

@@ -51,7 +51,7 @@ class TestLlmConfig(TestCase):
         #  may form a cluster alone: >= 0.60)
         expected = {
             "valid_specific": (True, True, True, True),
-            "valid_vague": (True, True, True, False),
+            "valid_vague": (True, True, True, True),
             job.LLM_UNCLASSIFIED: (True, True, True, False),
             "invalid_unrelated": (True, False, False, False),
             job.LLM_HARMFUL_SITE: (True, False, False, False),
@@ -209,8 +209,15 @@ class TestClassifyWithLlm(TestCase):
         self.assertEqual(written[RUNS_TABLE][0]["error"], "permission denied")
 
 
+REPORTS = [{"uuid": "a"}]
+
+
+@patch("broken_site_report_ml.main.classify_with_bugbug")
 @patch("broken_site_report_ml.main.classify_with_llm")
-@patch("broken_site_report_ml.main.run_bugbug_pipeline")
+@patch(
+    "broken_site_report_ml.main.select_and_translate",
+    return_value=(REPORTS, "2026-01-01T00:00:00"),
+)
 @patch("broken_site_report_ml.main.bigquery.Client")
 class TestMainCommand(TestCase):
     # The arguments the Airflow DAG passes.
@@ -219,50 +226,54 @@ class TestMainCommand(TestCase):
     def invoke(self, args):
         return CliRunner().invoke(job.main, args)
 
-    def test_airflow_command_runs_bugbug_then_gemini(
-        self, mock_bq_client, mock_bugbug, mock_llm
+    def test_airflow_command_runs_translation_then_gemini_then_bugbug(
+        self, mock_bq_client, mock_translate, mock_llm, mock_bugbug
     ):
         steps = Mock()
-        steps.attach_mock(mock_bugbug, "bugbug")
+        steps.attach_mock(mock_translate, "translate")
         steps.attach_mock(mock_llm, "llm")
+        steps.attach_mock(mock_bugbug, "bugbug")
 
         result = self.invoke(self.AIRFLOW_ARGS)
 
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual([call[0] for call in steps.mock_calls], ["bugbug", "llm"])
+        self.assertEqual(
+            [call[0] for call in steps.mock_calls], ["translate", "llm", "bugbug"]
+        )
         client = mock_bq_client.return_value
         mock_llm.assert_called_once_with(client, DATASET, job.LLM_DEFAULT_MAX_REPORTS)
+        mock_bugbug.assert_called_once_with(client, DATASET, REPORTS)
 
-    def test_gemini_still_runs_when_bugbug_fails(
-        self, mock_bq_client, mock_bugbug, mock_llm
-    ):
-        mock_bugbug.side_effect = RuntimeError("bugbug timed out")
-
-        result = self.invoke(self.AIRFLOW_ARGS)
-
-        mock_llm.assert_called_once()
-        self.assertNotEqual(result.exit_code, 0)
-        self.assertEqual(str(result.exception), "bugbug timed out")
-
-    def test_a_gemini_failure_does_not_fail_the_job(
-        self, mock_bq_client, mock_bugbug, mock_llm
+    def test_a_gemini_failure_fails_the_job_after_bugbug_has_run(
+        self, mock_bq_client, mock_translate, mock_llm, mock_bugbug
     ):
         mock_llm.side_effect = RuntimeError("permission denied")
 
         result = self.invoke(self.AIRFLOW_ARGS)
 
         mock_bugbug.assert_called_once()
-        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertEqual(str(result.exception), "permission denied")
 
-    def test_llm_only_skips_bugbug_and_lets_errors_through(
-        self, mock_bq_client, mock_bugbug, mock_llm
+    def test_nothing_is_classified_when_translation_fails(
+        self, mock_bq_client, mock_translate, mock_llm, mock_bugbug
     ):
-        mock_llm.side_effect = RuntimeError("permission denied")
+        mock_translate.side_effect = RuntimeError("translation failed")
 
+        result = self.invoke(self.AIRFLOW_ARGS)
+
+        mock_llm.assert_not_called()
+        mock_bugbug.assert_not_called()
+        self.assertNotEqual(result.exit_code, 0)
+
+    def test_llm_only_skips_translation_and_bugbug(
+        self, mock_bq_client, mock_translate, mock_llm, mock_bugbug
+    ):
         result = self.invoke(
             self.AIRFLOW_ARGS + ["--llm_only", "--llm_max_reports", "20"]
         )
 
+        self.assertEqual(result.exit_code, 0, result.output)
+        mock_translate.assert_not_called()
         mock_bugbug.assert_not_called()
         mock_llm.assert_called_once_with(mock_bq_client.return_value, DATASET, 20)
-        self.assertNotEqual(result.exit_code, 0)
