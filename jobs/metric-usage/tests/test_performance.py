@@ -4,6 +4,7 @@ takes milliseconds now, so the bound is loose."""
 import time
 
 from harness import resolve, table
+from metric_usage import lineage as L
 
 LIMIT = 5
 
@@ -62,3 +63,26 @@ def test_wide_unpivot_is_linear():
     )
     assert took < LIMIT
     assert len(r.carried("value")) == 16000
+
+
+def test_unpivot_shape_is_built_once(monkeypatch):
+    # every reference through the UNPIVOT once built its shape again. Counted
+    # rather than timed: a query large enough to pass LIMIT without the fix
+    # takes seconds with it.
+    calls = []
+    real = L.unpivoted
+
+    def counted(s, pivot):
+        calls.append(pivot)
+        return real(s, pivot)
+
+    monkeypatch.setattr(L, "unpivoted", counted)
+    cols = {f"c{i}": f"m{i}" for i in range(20)}
+    refs = ", ".join(f"MAX(IF(metric = '{c}', value, NULL)) AS x_{c}" for c in cols)
+    r = resolve(
+        f"SELECT {refs} FROM `moz-fx-data-shared-prod.app.wide_v1` "
+        f"UNPIVOT(value FOR metric IN ({', '.join(cols)}))",
+        table("app.wide_v1", cols),
+    )
+    assert len(calls) == 1
+    assert len(r.carried("x_c0")) == 20

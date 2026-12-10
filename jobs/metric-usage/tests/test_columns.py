@@ -451,6 +451,20 @@ def test_pivot_aggregate_over_a_struct_field():
     assert not any(p.startswith("metrics.") for p in r.columns)
 
 
+def test_each_pivot_of_a_chain_counts_what_it_reads():
+    # sqlglot hangs both pivots on the one FROM item
+    r = resolve(
+        f"SELECT COUNT(*) AS n FROM {FLAT_TBL} UNPIVOT(v FOR m IN (a_count, b_count)) "
+        "PIVOT(SUM(v) FOR c_name IN ('x'))",
+        COUNTS,
+    )
+    assert {m: (u.role, u.named) for m, u in r.uses.items()} == {
+        "a.count": ("filter", True),
+        "b.count": ("filter", True),
+        "c.name": ("filter", True),
+    }
+
+
 def test_unnest_alias_beside_a_pivot_names_its_column():
     r = resolve(
         f"SELECT * FROM (SELECT a_count, b_count, [1] AS arr FROM {FLAT_TBL}) "
@@ -495,6 +509,30 @@ def test_using_reaches_only_the_sources_of_its_join(select):
     assert "c.name" not in r.uses
     if select == "*":
         assert set(r.carried("id")) == {"client_id"}
+
+
+def test_using_counts_its_sources_in_from_order():
+    # sqlglot lists the UNNEST after the tables, which put c among the
+    # sources of b's join
+    app = "`moz-fx-data-shared-prod.app"
+    r = resolve(
+        f"SELECT a.k FROM {app}.a` CROSS JOIN UNNEST([1]) AS e "
+        f"JOIN {app}.b` USING (id) JOIN {app}.c` ON a.k = c.z",
+        *THREE,
+    )
+    assert "c.name" not in r.uses
+    assert r.uses["client_id"].role == "filter"
+
+
+def test_recursive_branch_reads_the_base_branchs_columns():
+    # sqlglot gives a recursive CTE's reference to itself a scope of its own
+    # over the base branch, and lists no sources for it
+    r = resolve(
+        f"WITH RECURSIVE r AS (SELECT a_count AS a, b_count AS b FROM {FLAT_TBL} "
+        "UNION ALL SELECT b AS a, a AS b FROM r) SELECT a FROM r",
+        COUNTS,
+    )
+    assert set(r.carried("a")) == {"a.count", "b.count"}
 
 
 JOINED = [

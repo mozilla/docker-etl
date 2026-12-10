@@ -335,21 +335,16 @@ def tuple_items(nodes):
     return out
 
 
-def item_alias(n):
-    """The name a FROM or JOIN item is read by. BigQuery's UNNEST(x) AS e keeps
-    e as the alias's column, so alias_or_name is empty for it."""
+def reference_alias(n):
+    """The name the SELECT reads a FROM or JOIN item by: a pivot's alias when
+    it has one (`flat UNPIVOT(...) AS u` is u), else the item's own.
+    BigQuery's UNNEST(x) AS e keeps e as the alias's column, so alias_or_name
+    is empty for it."""
     alias = n.alias_or_name or ""
     if not alias and isinstance(n, exp.Unnest):
         a = n.args.get("alias")
         cols = a.columns if a is not None else []
         alias = cols[0].name if cols else ""
-    return alias
-
-
-def reference_alias(n):
-    """The name the SELECT reads a FROM or JOIN item by: a pivot's alias when
-    it has one (`flat UNPIVOT(...) AS u` is u), else item_alias()."""
-    alias = item_alias(n)
     for p in n.args.get("pivots") or []:
         alias = p.alias or alias
     return alias
@@ -440,7 +435,7 @@ def pivoted(s, pivot):
             cell = mark(cell, transformed=True)
             for v in f.expressions:
                 out[pivot_column_name(v, agg)] = cell
-    return out, sorted(used & set(s)) + group, touch
+    return out, list(s), touch
 
 
 def pivot_column_name(value, agg):
@@ -773,7 +768,8 @@ class Resolver:
             return
         sources = [src for _, src in self.selected(scope)]
         for src in sources:
-            if isinstance(unwrap(src), Scope) and self.is_held(unwrap(src)):
+            base = unwrap(src)
+            if isinstance(base, Scope) and self.is_held(base):
                 self.source_shape(src, scope)
             holds = self.holds_of(src)
             if holds is None:
@@ -862,97 +858,45 @@ class Resolver:
 
     def source_shape(self, src, scope):
         if isinstance(src, Pivoted):
-            return self.pivoted_shape(src, scope)
+            return self.pivot_of(src, scope)[0]
         return self._source_shape(src, scope)
 
-    def references(self, scope):
-        """items(scope) when any FROM or JOIN item of scope has a pivot, else
-        None, so that sqlglot's own source list is used. sqlglot's sources
-        cannot say which reference is pivoted: it lists `base UNPIVOT(...) AS
-        u` as a table named base, not the CTE, and two references to one CTE
-        share its Scope."""
-        select = scope.expression
-        nodes = from_items(from_and_joins(select)) if isinstance(select, exp.Select) else []
-        if not any(n.args.get("pivots") for n in nodes):
-            return None
-        return self.items(scope)
-
-    def items(self, scope):
-        """[(alias, source)] for each FROM and JOIN item of scope, read off the
-        nodes themselves, with a Pivoted source for one under PIVOT or
-        UNPIVOT. Items inside a parenthesized join are listed one by one.
-        Anything still not mapped (a parenthesized join under a pivot) is
-        read as sqlglot lists its sources, without the pivot, while every
-        other item keeps its own."""
-        key = ("items", id(scope))
-        if key in self.memo:
-            return self.memo[key]
-        select = scope.expression
-        nodes = from_items(from_and_joins(select)) if isinstance(select, exp.Select) else []
-        by_expr = {}
-        for c in scope.derived_table_scopes + scope.udtf_scopes:
-            # a FROM subquery is keyed by its Select and by the Subquery
-            # node around it, which is what the FROM holds
-            by_expr[id(c.expression)] = c
-            by_expr[id(c.expression.parent)] = c
-        out, unmapped = [], False
-        for n in nodes:
-            src = by_expr.get(id(n))
-            if src is None and isinstance(n, exp.Table):
-                cte = None if n.db else scope.cte_sources.get(n.name)
-                src = cte or n
-            if src is None:
-                unmapped = True
-                continue
-            for p in n.args.get("pivots") or []:
-                src = Pivoted(src, p)
-            out.append((reference_alias(n).lower(), src))
-        if unmapped:
-            try:
-                listed = scope.selected_sources.items()
-            except Exception:
-                listed = []
-            have = {id(unwrap(src)) for _, src in out}
-            for alias, v in listed:
-                src = v[1] if isinstance(v, tuple) else v
-                if id(src) not in have:
-                    out.append((alias.lower(), src))
-        self.memo[key] = out
-        return out
-
     def sources_of(self, scope):
-        """scope.sources by lowercase alias, with each pivoted reference's
-        alias naming its Pivoted source (see references())."""
+        """scope.sources by lowercase alias, with each alias selected() lists
+        naming its source there: a pivoted reference's alias names its Pivoted
+        source."""
         key = ("sources", id(scope))
         if key not in self.memo:
             out = {k.lower(): v for k, v in scope.sources.items()}
-            for alias, src in self.references(scope) or []:
+            for alias, src in self.selected(scope):
                 if alias:
                     out[alias] = src
             self.memo[key] = out
         return self.memo[key]
 
-    def pivoted_shape(self, ref, scope):
-        """What a PIVOT or UNPIVOT gives from its source's shape. The shape is
-        computed once per reference and source shape. What the pivot reads
-        counts every time, for whatever is being evaluated: every row of the
-        result depends on it, whichever column is read."""
-        s = self.source_shape(ref.src, scope)
+    def pivot_of(self, ref, scope):
+        """(shape, columns read, what naming them touches) for what a PIVOT or
+        UNPIVOT gives from its source's shape, computed once per reference."""
         key = ("pivoted", id(ref))
-        cached = self.memo.get(key)
-        if cached is None or cached[0] is not s:
+        if key not in self.memo:
+            s = self.source_shape(ref.src, scope)
             if not isinstance(s, dict) or isinstance(s, Leaf):
-                out, read, names = s, [], Leaf()
+                self.memo[key] = s, [], Leaf()
             elif ref.pivot.args.get("unpivot"):
-                out, read, names = unpivoted(s, ref.pivot)
+                self.memo[key] = unpivoted(s, ref.pivot)
             else:
-                out, read, names = pivoted(s, ref.pivot)
-            cached = (s, out, read, names)
-            self.memo[key] = cached
-        _, out, read, names = cached
-        merge_into(self.touched, names)
-        self.read_columns(ref.src, read)
-        return out
+                self.memo[key] = pivoted(s, ref.pivot)
+        return self.memo[key]
+
+    def count_pivots(self, src, scope):
+        """What the pivots of src read counts for whatever is being evaluated:
+        every row of the result depends on it, whichever column is read. Each
+        pivot of a chain (t UNPIVOT(...) PIVOT(...)) reads the one under it."""
+        while isinstance(src, Pivoted):
+            _, read, names = self.pivot_of(src, scope)
+            merge_into(self.touched, names)
+            self.read_columns(src.src, read)
+            src = src.src
 
     def _source_shape(self, src, scope):
         if isinstance(src, exp.Table):
@@ -1100,28 +1044,72 @@ class Resolver:
         return empty if empty is not None else element
 
     def selected(self, scope):
-        """(alias, source) for what this SELECT reads in its FROM and JOINs.
+        """[(alias, source)] for what this SELECT reads in its FROM and JOINs,
+        in the order it lists them, with a Pivoted source for an item under
+        PIVOT or UNPIVOT. Items inside a parenthesized join are listed one by
+        one.
 
-        scope.selected_sources does this, but raises when two sources share an
-        alias, which every SELECT with more than one unaliased UNNEST does (both
-        alias to ""). This falls back to reading the FROM and JOIN nodes
-        (items()), as it does when any of them has a pivot.
+        Read off the FROM and JOIN nodes rather than scope.selected_sources,
+        which raises when two sources share an alias (every unaliased UNNEST
+        is ""), does not keep the FROM order, and cannot say which reference
+        is pivoted: it lists `base UNPIVOT(...) AS u` as a table named base,
+        not the CTE, and two references to one CTE share its Scope. As a
+        safety net, a node this cannot map is read as sqlglot lists the
+        scope's sources, after the items it could.
         """
+        return self._items(scope)[0]
+
+    def _items(self, scope):
+        """(selected(scope), {id(node): its position there}) for each FROM and
+        JOIN node selected() maps, so that using() can place a join's item."""
         key = ("selected", id(scope))
         if key in self.memo:
             return self.memo[key]
-        out = self.references(scope)
-        if out is not None:
-            self.memo[key] = out
-            return out
-        try:
-            out = [
-                (a, v[1] if isinstance(v, tuple) else v) for a, v in scope.selected_sources.items()
-            ]
-        except Exception:
-            out = self.items(scope)
-        self.memo[key] = out
-        return out
+        select = scope.expression
+        nodes = from_items(from_and_joins(select)) if isinstance(select, exp.Select) else []
+        by_expr = {}
+        for c in scope.derived_table_scopes + scope.udtf_scopes:
+            # a FROM subquery is keyed by its Select and by the Subquery
+            # node around it, which is what the FROM holds
+            by_expr[id(c.expression)] = c
+            by_expr[id(c.expression.parent)] = c
+        out, unmapped, at = [], False, {}
+        for n in nodes:
+            src = by_expr.get(id(n))
+            if src is None and isinstance(n, exp.Table):
+                cte = None if n.db else scope.cte_sources.get(n.name)
+                src = cte or n
+            if src is None:
+                unmapped = True
+                continue
+            for p in n.args.get("pivots") or []:
+                src = Pivoted(src, p)
+            at[id(n)] = len(out)
+            out.append((reference_alias(n).lower(), src))
+        if unmapped:
+            try:
+                listed = scope.selected_sources.items()
+            except Exception:
+                listed = []
+            have = {id(unwrap(src)) for _, src in out}
+            for alias, v in listed:
+                src = v[1] if isinstance(v, tuple) else v
+                if id(src) not in have:
+                    out.append((alias.lower(), src))
+        self.memo[key] = out, at
+        return out, at
+
+    def using(self, scope):
+        """[(position, column)] for each column a JOIN ... USING of scope
+        names, where position is that of the item the join brings in among
+        selected(scope), or None when it is not listed there on its own (a
+        parenthesized join, or a node selected() could not map)."""
+        at = self._items(scope)[1]
+        return [
+            (at.get(id(j.this)), (ident.name or "").lower())
+            for j in scope.expression.args.get("joins") or []
+            for ident in j.args.get("using") or []
+        ]
 
     # expressions
 
@@ -1582,13 +1570,13 @@ class Resolver:
             with self.holding(scope, ROWS):
                 for _, src in self.selected(scope):
                     self.source_shape(src, scope)
+                    self.count_pivots(src, scope)
         else:
             # What a PIVOT or UNPIVOT names decides the rows too (UNPIVOT drops
             # NULL values), so it counts with no column of it read:
             # SELECT COUNT(*) FROM t UNPIVOT(v FOR m IN (a, b))
             for _, src in self.selected(scope):
-                if isinstance(src, Pivoted):
-                    self.source_shape(src, scope)
+                self.count_pivots(src, scope)
         cols = SelectColumns(select)
         for i, proj in enumerate(select.expressions):
             star = star_of(proj)
@@ -1765,26 +1753,16 @@ class Resolver:
         names are bare identifiers rather than columns, so they are looked up
         in every source here; an unqualified client_id in the SELECT list
         resolves to only one of them."""
-        joins = scope.expression.args.get("joins") or []
         sources = self.selected(scope)
-        for at, j in enumerate(joins):
+        for at, name in self.using(scope):
             # USING names a column of the item this join brings in and of what
             # comes before it, not of the items later joins bring in
-            upto = sources
-            if len(sources) == len(joins) + 1:
-                upto = sources[: at + 2]
-            else:
-                right = reference_alias(j.this).lower()
-                hits = [i for i, (a, _) in enumerate(sources) if (a or "").lower() == right]
-                if right and len(hits) == 1:
-                    upto = sources[: hits[0] + 1]
-            for ident in j.args.get("using") or []:
-                name = (ident.name or "").lower()
-                for _, src in upto:
-                    got = access(self.source_shape(src, scope), [name])
-                    self.read_column(src, name)
-                    if got:
-                        merge_into(self.touched, referenced(got, name))
+            upto = sources if at is None else sources[: at + 1]
+            for _, src in upto:
+                got = access(self.source_shape(src, scope), [name])
+                self.read_column(src, name)
+                if got:
+                    merge_into(self.touched, referenced(got, name))
 
     def projection(self, proj, scope):
         """The shape of one SELECT item, keeping a struct a function rebuilds.
@@ -1862,11 +1840,8 @@ class Resolver:
             # a JOIN USING column is one column of the result, the same value
             # in the joined source as in what it joins to, so it holds what
             # both carry; a later join's same-named column is its own
-            using = collections.defaultdict(set)
-            for j in scope.expression.args.get("joins") or []:
-                for i in j.args.get("using") or []:
-                    using[reference_alias(j.this).lower()].add((i.name or "").lower())
-            for alias, src in self.selected(scope):
+            using = set(self.using(scope))
+            for at, (alias, src) in enumerate(self.selected(scope)):
                 if isinstance(unwrap(src), exp.Table):
                     self.star_tables.add(norm_table(unwrap(src), self.project))
                 s = self.source_shape(src, scope)
@@ -1879,7 +1854,7 @@ class Resolver:
                         if k not in fields:
                             fields[k] = v
                             origin[k] = src
-                        elif k in using.get((alias or "").lower(), ()):
+                        elif (at, k) in using:
                             fields[k] = merge_shapes(fields[k], v)
         if not isinstance(fields, dict) or isinstance(fields, Leaf):
             return None, {}, False
