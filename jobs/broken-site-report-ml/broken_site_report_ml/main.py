@@ -420,7 +420,7 @@ LLM_HARMFUL_SITE = "invalid_harmful_site"
 # sit off the dashboard's thresholds (0.03, 0.10, 0.5, 0.60) and slider steps.
 LLM_SCORES = {
     "valid_specific": ("valid", 0.96),
-    "valid_vague": ("valid", 0.61),
+    "valid_vague": ("valid", 0.56),
     "invalid_unrelated": ("invalid", 0.92),
     LLM_HARMFUL_SITE: ("invalid", 0.92),
     "invalid_meaningless": ("invalid", 0.99),
