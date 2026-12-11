@@ -23,7 +23,7 @@ from highwind.gbstats_compute import (
     INSUFFICIENT_DATA,
     NOT_STARTED,
 )
-from highwind.metrics import CUMULATIVE_WEEKLY, Metric
+from highwind.metrics import CUMULATIVE_WEEKLY, Metric, Ratio
 
 AS_OF = datetime.date(2026, 8, 20)
 
@@ -977,7 +977,7 @@ def experiment_requesting(metric_names):
     )
 
 
-def test_a_resolved_ratio_is_not_reported_as_a_problem(monkeypatch, caplog):
+def test_a_resolving_parser_fills_a_ratio_and_its_experiment_list(monkeypatch, caplog):
     caplog.set_level(logging.WARNING)
 
     def fake_build_aggregation_plan(configs, metric_names, app):
@@ -998,10 +998,28 @@ def test_a_resolved_ratio_is_not_reported_as_a_problem(monkeypatch, caplog):
     monkeypatch.setattr(analysis, "build_aggregation_plan", fake_build_aggregation_plan)
     experiment = experiment_requesting(["ad_click_rate", "an_unresolvable_metric"])
 
-    metrics_by_slug, resolved_metrics, _ = analysis.resolve_run_metrics(
-        [experiment], configs=FakeMetricConfigs()
+    metrics_by_slug, ratios_by_slug, resolved_metrics, resolved_ratios, _ = (
+        analysis.resolve_run_metrics([experiment], configs=FakeMetricConfigs())
     )
 
+    assert set(resolved_ratios) == {"ad_click_rate"}
     assert metrics_by_slug == {"a-slug": []}
+    assert [ratio.name for ratio in ratios_by_slug["a-slug"]] == ["ad_click_rate"]
+    assert ratios_by_slug["a-slug"][0].numerator.name == "ad_clicks"
+    assert ratios_by_slug["a-slug"][0].denominator.name == "search_count"
     assert "an_unresolvable_metric' not computed" in caplog.text
     assert "ad_click_rate' not computed" not in caplog.text
+
+
+def test_run_windows_covers_both_an_experiments_metrics_and_its_ratios():
+    ratio = Ratio(
+        name="ad_click_rate",
+        numerator=TEST_METRICS[0],
+        denominator=TEST_METRICS[0],
+        window_rules=(CUMULATIVE_WEEKLY,),
+    )
+
+    windows = analysis.run_windows(EXPERIMENT, AS_OF, (*TEST_METRICS, ratio))
+
+    assert {window.kind for window in windows} == {"cumulative"}
+    assert windows
