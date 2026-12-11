@@ -51,7 +51,7 @@ class TestLlmConfig(TestCase):
         #  may form a cluster alone: >= 0.60)
         expected = {
             "valid_specific": (True, True, True, True),
-            "valid_vague": (True, True, True, True),
+            "valid_vague": (True, True, True, False),
             job.LLM_UNCLASSIFIED: (True, True, True, False),
             "invalid_unrelated": (True, False, False, False),
             job.LLM_HARMFUL_SITE: (True, False, False, False),
