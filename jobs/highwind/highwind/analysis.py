@@ -35,7 +35,9 @@ from .metrics import (
     build_aggregation_plan,
     load_metric_hub,
     metrics_for_experiment,
+    ratios_for_experiment,
     split_resolved_metrics,
+    split_resolved_ratios,
 )
 
 logger = logging.getLogger(__name__)
@@ -370,17 +372,27 @@ def resolve_run_metrics(experiments, configs, app=discovery.DEFAULT_APP_NAME):
     definitions (for the SQL itself). A name that does not resolve, whether metric-hub has no
     `nimbus/` definition for it or its windows are not ones Highwind can express, is reported
     against every experiment that asked for it rather than failing the run or that experiment.
+
+    A name that resolves as a ratio instead (`metrics.split_resolved_ratios`) is reported the same
+    way when its own components do not resolve. A ratio that does resolve is left out of
+    `metrics_by_slug`: Highwind reports a ratio's own window results separately, not as one more
+    entry in an experiment's metric list.
     """
     requested = {name for experiment in experiments for name in experiment.metric_names}
     plan = build_aggregation_plan(configs, requested, app)
     resolved_metrics, unresolved_metrics = split_resolved_metrics(plan)
+    resolved_ratios, unresolved_ratios = split_resolved_ratios(
+        plan, resolved_metrics, unresolved_metrics
+    )
+    ratio_names = {*resolved_ratios, *unresolved_ratios}
     metrics_by_slug = {}
     for experiment in experiments:
-        exp_metrics, problems = metrics_for_experiment(
-            experiment, resolved_metrics, unresolved_metrics
+        exp_metrics, metric_problems = metrics_for_experiment(
+            experiment, resolved_metrics, unresolved_metrics, ratio_names
         )
+        _, ratio_problems = ratios_for_experiment(experiment, resolved_ratios, unresolved_ratios)
         metrics_by_slug[experiment.slug] = exp_metrics
-        for problem in problems:
+        for problem in (*metric_problems, *ratio_problems):
             logger.warning(
                 f"{experiment.slug}: metric {problem.name!r} not computed: {problem.reason}",
                 extra={"experiment_slug": experiment.slug, "metric": problem.name},
