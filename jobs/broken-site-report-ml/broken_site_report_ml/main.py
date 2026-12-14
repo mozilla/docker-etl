@@ -422,7 +422,7 @@ LLM_SCORES = {
     "valid_specific": ("valid", 0.96),
     "valid_vague": ("valid", 0.56),
     "invalid_unrelated": ("invalid", 0.92),
-    LLM_HARMFUL_SITE: ("invalid", 0.92),
+    LLM_HARMFUL_SITE: ("invalid", 0.98),
     "invalid_meaningless": ("invalid", 0.99),
     "invalid_spam_abuse": ("invalid", 0.99),
     LLM_UNCLASSIFIED: ("valid", 0.51),
