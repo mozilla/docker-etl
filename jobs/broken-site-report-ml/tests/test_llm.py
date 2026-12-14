@@ -54,7 +54,7 @@ class TestLlmConfig(TestCase):
             "valid_vague": (True, True, True, False),
             job.LLM_UNCLASSIFIED: (True, True, True, False),
             "invalid_unrelated": (True, False, False, False),
-            job.LLM_HARMFUL_SITE: (True, False, False, False),
+            job.LLM_HARMFUL_SITE: (False, False, False, False),
             "invalid_meaningless": (False, False, False, False),
             "invalid_spam_abuse": (False, False, False, False),
         }
