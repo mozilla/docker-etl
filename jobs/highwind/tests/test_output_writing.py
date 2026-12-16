@@ -1157,6 +1157,11 @@ def ratio_cell_from_records(records, winsorize_mode="off"):
 # Constant pre values across units: no pre-period variance, so theta is always zero regardless of
 # the post-period records, the same trick `unit_cell` uses for the plain-mean tests above.
 NO_COVARIATE_RECORDS = [(2, 10, 1, 1), (3, 11, 1, 1), (1, 9, 1, 1), (4, 12, 1, 1)]
+
+# No pre-period rows at all, rather than pre-period rows with no variance: every `_pre` sum is
+# zero, the shape a covariate that was never available (no preenrollment data) takes.
+NO_PRE_DATA_RECORDS = [(2, 10, 0, 0), (3, 11, 0, 0), (1, 9, 0, 0), (4, 12, 0, 0)]
+
 VARYING_COVARIATE_RECORDS = [
     (2, 10, 1, 9), (3, 11, 2, 10), (1, 9, 0, 8), (4, 12, 3, 11), (2, 9, 1, 8),
     (5, 13, 2, 11), (0, 8, 0, 7), (3, 10, 1, 9), (4, 11, 3, 10), (1, 9, 1, 8),
@@ -1191,9 +1196,39 @@ def test_a_ratio_branch_value_is_its_ratio_of_sums_when_the_covariate_carries_no
     assert values[2] == ("treatment-b", None)
 
 
-def test_a_ratio_branch_value_is_adjusted_then_recentred_by_the_pooled_covariate_ratio():
+def test_a_ratio_branch_value_is_its_ratio_of_sums_when_the_covariate_is_entirely_unavailable():
+    analysis = build(
+        experiment=THREE_ARMS,
+        metrics=[RATIO_METRIC],
+        results=[
+            result("ad_click_rate", 1, "cumulative", "forming", branch=branch, point=1.0,
+                   lower=-1.0, upper=3.0)
+            for branch in ("treatment-a", "treatment-b")
+        ],
+        cells={
+            ("ad_click_rate", "cumu:1", "all_enrolled", "control"): ratio_cell_from_records(
+                NO_PRE_DATA_RECORDS
+            ),
+            ("ad_click_rate", "cumu:1", "all_enrolled", "treatment-a"): ratio_cell_from_records(
+                NO_PRE_DATA_RECORDS
+            ),
+        },
+    )
+
+    sums = [m_post for m_post, d_post, m_pre, d_pre in NO_PRE_DATA_RECORDS]
+    denominators = [d_post for m_post, d_post, m_pre, d_pre in NO_PRE_DATA_RECORDS]
+    expected = sum(sums) / sum(denominators)
+    values = values_of(windows_of(analysis, "ad_click_rate")[0])
+    assert values[0] == ("control", pytest.approx(expected))
+    assert values[1] == ("treatment-a", pytest.approx(expected))
+    assert values[2] == ("treatment-b", None)
+
+
+def test_a_ratio_branch_values_recentring_cancels_out_when_both_branches_share_a_cell():
     # Both branches share the exact same cell, so whatever theta is fitted, the recentring by the
-    # pooled pre-period ratio must cancel it out and leave each branch at its own raw ratio.
+    # pooled pre-period ratio must cancel it out and leave each branch at its own raw ratio. It
+    # does not on its own show that a difference between branches is adjusted for; see
+    # test_a_ratio_branch_value_is_adjusted_by_the_windows_pooled_covariate_slope for that.
     cell = ratio_cell_from_records(VARYING_COVARIATE_RECORDS)
     analysis = build(
         metrics=[RATIO_METRIC],
@@ -1211,6 +1246,30 @@ def test_a_ratio_branch_value_is_adjusted_then_recentred_by_the_pooled_covariate
     [(_, reference), (_, treatment)] = values_of(windows_of(analysis, "ad_click_rate")[0])
     assert reference == pytest.approx(expected)
     assert treatment == pytest.approx(expected)
+
+
+def test_a_ratio_branch_value_is_adjusted_by_the_windows_pooled_covariate_slope():
+    control = ratio_cell_from_records(VARYING_COVARIATE_RECORDS[:5])
+    treatment = ratio_cell_from_records(VARYING_COVARIATE_RECORDS[5:])
+    analysis = build(
+        metrics=[RATIO_METRIC],
+        results=[result("ad_click_rate", 1, "cumulative", "forming", point=0.0, lower=-1.0,
+                        upper=1.0)],
+        cells={
+            ("ad_click_rate", "cumu:1", "all_enrolled", "control"): control,
+            ("ad_click_rate", "cumu:1", "all_enrolled", "treatment"): treatment,
+        },
+    )
+
+    raw_control = sum(m_post for m_post, d_post, m_pre, d_pre in VARYING_COVARIATE_RECORDS[:5])
+    raw_control /= sum(d_post for m_post, d_post, m_pre, d_pre in VARYING_COVARIATE_RECORDS[:5])
+    raw_treatment = sum(m_post for m_post, d_post, m_pre, d_pre in VARYING_COVARIATE_RECORDS[5:])
+    raw_treatment /= sum(d_post for m_post, d_post, m_pre, d_pre in VARYING_COVARIATE_RECORDS[5:])
+    [(_, reference), (_, treatment_value)] = values_of(windows_of(analysis, "ad_click_rate")[0])
+    assert reference == pytest.approx(0.23691618949072032)
+    assert treatment_value == pytest.approx(0.25324384289968194)
+    assert reference != pytest.approx(raw_control)
+    assert treatment_value != pytest.approx(raw_treatment)
 
 
 def test_a_ratio_window_records_winsorization_as_off():

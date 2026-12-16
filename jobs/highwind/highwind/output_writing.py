@@ -19,6 +19,7 @@ import pathlib
 import traceback
 from dataclasses import dataclass
 
+from gbstats.models.statistics import RatioStatistic
 from google.cloud import bigquery
 from mozilla_nimbus_schemas.highwind import (
     HighwindAnalysis,
@@ -760,8 +761,9 @@ def branch_means(experiment, metric, window, cells, segment):
     try:
         theta = gbstats_compute.window_theta(experiment, metric, window, cells, segment)
         if is_ratio:
-            pooled_pre = sum(cell["pre_sum_m"] for cell in reported) / sum(
-                cell["pre_sum_d"] for cell in reported
+            pre_d_total = sum(cell["pre_sum_d"] for cell in reported)
+            pooled_pre = (
+                sum(cell["pre_sum_m"] for cell in reported) / pre_d_total if pre_d_total else 0.0
             )
         else:
             pooled_pre = sum(cell["pre_sum"] for cell in reported) / sum(
@@ -798,12 +800,21 @@ def branch_mean(cell, theta, pooled_pre_mean):
 
 def branch_mean_ratio(cell, theta, pooled_pre_ratio):
     """`branch_mean`'s ratio counterpart: this branch's own CUPED-adjusted ratio, recentred by the
-    pooled ratio of the covariate's numerator and denominator rather than a single pooled mean."""
+    pooled ratio of the covariate's numerator and denominator rather than a single pooled mean.
+
+    `adjusted_ratio` falls back to a plain, unadjusted `RatioStatistic` when `theta` carries no
+    adjustment to apply, which has no `mean_post`/`mean_pre` of its own to recentre: its `mean` is
+    the unadjusted one already.
+    """
     if cell is None or cell["n"] < gbstats_compute.MIN_UNITS:
         return empty_interval()
     try:
         statistic = gbstats_compute.adjusted_ratio(cell, theta)
-        mean = statistic.mean_post - theta * (statistic.mean_pre - pooled_pre_ratio)
+        mean = (
+            statistic.mean
+            if isinstance(statistic, RatioStatistic)
+            else statistic.mean_post - theta * (statistic.mean_pre - pooled_pre_ratio)
+        )
         halfwidth = gbstats_compute.ratio_halfwidth(cell, theta)
     except Exception:
         return empty_interval()

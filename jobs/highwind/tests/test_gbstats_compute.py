@@ -643,6 +643,36 @@ def test_a_ratio_metric_produces_a_populated_interval_through_compute_statistics
     assert "absolute" in treatment
 
 
+NO_PRE_DATA_RECORDS = [(1, 10, 0, 0), (2, 11, 0, 0), (0, 9, 0, 0), (3, 12, 0, 0)]
+TREATMENT_NO_PRE_DATA_RECORDS = [(2, 10, 0, 0), (3, 11, 0, 0), (1, 9, 0, 0), (4, 12, 0, 0)]
+
+
+def test_a_ratio_metric_with_no_pre_period_data_at_all_still_produces_an_interval():
+    # Every _pre value is 0 for both branches, not merely constant: pooled_theta_ratio falls back
+    # to theta=0 the same as test_pooled_theta_ratio_is_zero_when_the_covariate_never_moves, but
+    # RegressionAdjustedRatioStatistic.mean and .variance also collapse to zero whenever a
+    # branch's own pre-period denominator sum is zero, which only the entirely-absent case
+    # triggers; adjusted_ratio's fallback to a plain RatioStatistic is what this test exercises.
+    cells = {
+        ("ad_click_rate", "cumu:1", "all_enrolled", "control"): ratio_branch(
+            NO_PRE_DATA_RECORDS
+        ),
+        ("ad_click_rate", "cumu:1", "all_enrolled", "treatment-a"): ratio_branch(
+            TREATMENT_NO_PRE_DATA_RECORDS
+        ),
+    }
+
+    results = {
+        result["branch"]: result
+        for result in gbstats_compute.compute_statistics(EXPERIMENT, [RATIO], WINDOWS, cells)
+    }
+    treatment = results["treatment-a"]
+
+    assert treatment["state"] in (gbstats_compute.FORMING, gbstats_compute.CONFIDENT)
+    assert treatment["theta"] == 0.0
+    assert treatment["lower"] < treatment["point"] < treatment["upper"]
+
+
 def test_a_ratio_cell_below_the_minimum_units_is_insufficient_data():
     cells = {
         ("ad_click_rate", "cumu:1", "all_enrolled", "control"): ratio_branch(REFERENCE_RECORDS),

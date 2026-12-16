@@ -21,6 +21,7 @@ from gbstats.messages import (
     ZERO_NEGATIVE_VARIANCE_MESSAGE,
 )
 from gbstats.models.statistics import (
+    RatioStatistic,
     RegressionAdjustedRatioStatistic,
     RegressionAdjustedStatistic,
     SampleMeanStatistic,
@@ -39,6 +40,12 @@ MIN_UNITS = 2
 # The grid the sequential tuning parameter is quantised onto, as a ratio between adjacent points.
 # See `tuning_parameter` for why it is quantised at all.
 TUNING_GRID = 10
+
+# Treated as zero rather than requiring an exact match: a pre-period variance or a fitted theta
+# this close to zero is indistinguishable from zero given the rounding a BigQuery sum of many rows
+# can carry, and matches the tolerance gbstats' own `create_theta_adjusted_statistics` applies to a
+# ratio's fitted theta before deciding whether to fall back to an unadjusted estimate.
+ZERO_TOLERANCE = 1e-8
 
 ERROR = "error"
 NOT_STARTED = "not_started"
@@ -134,7 +141,7 @@ def window_theta(experiment, metric, window, cells, segment=discovery.ALL_ENROLL
     return pooled_theta(reported)
 
 
-def compute_cell(experiment, metric, window, segment, treatment, cells, theta, failure):
+def compute_cell(experiment, metric, window, segment, branch, cells, theta, failure):
     """One cell: its state, and its interval when it has one."""
     identity = dict(
         metric=metric.name,
@@ -143,33 +150,33 @@ def compute_cell(experiment, metric, window, segment, treatment, cells, theta, f
         window_kind=window.kind,
         window_start=window.start,
         window_end=window.end,
-        branch=treatment,
+        branch=branch,
         reference_branch=experiment.reference_branch,
     )
     if failure:
         return dict(identity, state=ERROR, error=str(failure)[:500])
 
     reference = cells.get((metric.name, window.label, segment, experiment.reference_branch))
-    candidate = cells.get((metric.name, window.label, segment, treatment))
-    if reference is None or candidate is None:
+    treatment = cells.get((metric.name, window.label, segment, branch))
+    if reference is None or treatment is None:
         return dict(identity, state=NOT_STARTED)
-    if min(reference["n"], candidate["n"]) < MIN_UNITS:
+    if min(reference["n"], treatment["n"]) < MIN_UNITS:
         return dict(
             identity,
             state=INSUFFICIENT_DATA,
             n_reference=reference["n"],
-            n_treatment=candidate["n"],
+            n_treatment=treatment["n"],
         )
 
     try:
         interval = (
-            sequential_interval_ratio(reference, candidate, theta)
+            sequential_interval_ratio(reference, treatment, theta)
             if isinstance(metric, Ratio)
-            else sequential_interval(reference, candidate, theta)
+            else sequential_interval(reference, treatment, theta)
         )
     except Exception as error:  # the state IS the error classification
         logger.exception(
-            f"{experiment.slug} {metric.name} {window.label} {treatment} failed",
+            f"{experiment.slug} {metric.name} {window.label} {branch} failed",
             extra={
                 "experiment_slug": experiment.slug,
                 "metric": metric.name,
@@ -185,14 +192,14 @@ def compute_cell(experiment, metric, window, segment, treatment, cells, theta, f
             identity,
             state=INSUFFICIENT_DATA,
             n_reference=reference["n"],
-            n_treatment=candidate["n"],
+            n_treatment=treatment["n"],
         )
     state = CONFIDENT if excludes_zero(interval) else FORMING
     return dict(
         identity,
         state=state,
         n_reference=reference["n"],
-        n_treatment=candidate["n"],
+        n_treatment=treatment["n"],
         **interval,
     )
 
@@ -213,7 +220,8 @@ def sequential_interval(reference, treatment, theta):
 
 def sequential_interval_ratio(reference, treatment, theta):
     """`sequential_interval`'s ratio counterpart: the same always-valid relative interval, built
-    from `RegressionAdjustedRatioStatistic` instead of `RegressionAdjustedStatistic`.
+    from `RegressionAdjustedRatioStatistic` instead of `RegressionAdjustedStatistic` (or, when
+    `theta` has no adjustment to apply, the plain `RatioStatistic` `adjusted_ratio` falls back to).
 
     gbstats' sequential test does not special-case a ratio (see `finalize_interval`): everything
     ratio-specific is in how the statistic itself is built (`adjusted_ratio`) and in its own
@@ -257,6 +265,15 @@ def finalize_interval(reference_statistic, treatment_statistic, theta):
 
 
 def relative_denominator(reference_statistic):
+    """The reference branch's own unadjusted mean, scaling the relative effect back to the
+    metric's absolute units.
+
+    A plain `RatioStatistic` (`adjusted_ratio`'s no-adjustment fallback) has no `unadjusted_mean`
+    of its own, because it carries no adjustment to strip away in the first place: its `mean` is
+    the unadjusted one.
+    """
+    if isinstance(reference_statistic, RatioStatistic):
+        return abs(reference_statistic.mean)
     return abs(reference_statistic.unadjusted_mean)
 
 
@@ -362,14 +379,14 @@ def pooled_theta_ratio(branches):
     own two-branch `compute_theta_regression_adjusted_ratio` computes at `theta=1`, over every
     reporting branch rather than just a pair, matching gbstats' formula exactly at N=2.
 
-    Falls back to no adjustment when the pooled pre-period variance is zero or negative, rather
-    than dividing by zero.
+    Falls back to no adjustment when the pooled pre-period variance is at or below zero, rather
+    than dividing by zero or by a sliver of rounding noise either side of it.
     """
     if sum(branch["n"] for branch in branches) < 2:
         return 0.0
     statistics = [adjusted_ratio(branch, theta=1) for branch in branches]
     var_pre_total = sum(statistic.var_pre for statistic in statistics)
-    if var_pre_total <= 0:
+    if var_pre_total <= ZERO_TOLERANCE:
         return 0.0
     covariance_total = sum(statistic.covariance for statistic in statistics)
     return -covariance_total / var_pre_total
@@ -395,13 +412,23 @@ def adjusted(cell, theta):
 
 
 def adjusted_ratio(cell, theta):
-    """One branch's ratio sufficient statistics as a CUPED-adjusted ratio statistic.
+    """One branch's ratio sufficient statistics as a CUPED-adjusted ratio statistic, or as a plain
+    `unadjusted_ratio` when `theta` carries no adjustment to apply.
 
     The fifteen numbers `sql_generation.ratio_rollup_select` computes are exactly what
     `RegressionAdjustedRatioStatistic` needs: a `SampleMeanStatistic` for each of the numerator's
     and denominator's post- and pre-period sums, and the six cross products of post/pre and
     numerator/denominator that its delta-method variance and `theta` fit are built from.
+
+    `RegressionAdjustedRatioStatistic.mean` and `.variance` collapse to zero whenever either
+    period's denominator sum is zero, even at `theta=0`, which both discards this branch's real
+    post-period ratio and reports a confident-looking zero-width interval around it rather than
+    reading as the missing data it is. Falling back to the unadjusted statistic below `theta`'s
+    own tolerance avoids that: gbstats' own `create_theta_adjusted_statistics` reverts to the same
+    plain statistic for a ratio whose fitted theta is this close to zero, for the same reason.
     """
+    if abs(theta) < ZERO_TOLERANCE:
+        return unadjusted_ratio(cell)
     return RegressionAdjustedRatioStatistic(
         n=cell["n"],
         m_statistic_post=SampleMeanStatistic(
@@ -423,6 +450,21 @@ def adjusted_ratio(cell, theta):
         m_post_d_pre_sum_of_products=cell["sum_m_post_d_pre"],
         m_pre_d_post_sum_of_products=cell["sum_m_pre_d_post"],
         theta=theta,
+    )
+
+
+def unadjusted_ratio(cell):
+    """One branch's ratio statistic with no covariate adjustment, built from its post-period sums
+    alone: the fallback `adjusted_ratio` uses when `theta` carries no adjustment to apply."""
+    return RatioStatistic(
+        n=cell["n"],
+        m_statistic=SampleMeanStatistic(
+            n=cell["n"], sum=cell["sum_m"], sum_squares=cell["sum_m_squares"]
+        ),
+        d_statistic=SampleMeanStatistic(
+            n=cell["n"], sum=cell["sum_d"], sum_squares=cell["sum_d_squares"]
+        ),
+        m_d_sum_of_products=cell["sum_m_d"],
     )
 
 
