@@ -38,6 +38,21 @@ ACTIVE_USERS_SOURCE = AggregationSource(
     submission_date_column="submission_date",
     columns=("is_dau", "days_active_bits"),
 )
+# A mobile Glean source templated on its channel's dataset, the shape metric-hub's own `baseline`
+# and `metrics` sources resolve to for Fenix and Firefox iOS: `from_expression` is already rendered
+# for the default (release) dataset, and `from_expression_template` is the raw, unrendered form
+# `from_expr_for` renders again for any other channel.
+MOBILE_BASELINE_SOURCE = AggregationSource(
+    data_source="baseline",
+    from_expression="moz-fx-data-shared-prod.org_mozilla_firefox.baseline",
+    from_expression_template="moz-fx-data-shared-prod.{dataset}.baseline",
+    default_dataset="org_mozilla_firefox",
+    client_id_column="client_info.client_id",
+    group_id_column="profile_group_id",
+    analysis_units=("client_id",),
+    submission_date_column="submission_date",
+    columns=(),
+)
 
 
 def reducer(bucket_aggregate, combine=Combine.SUM, no_rows="0", finalize="{combined}"):
@@ -84,10 +99,16 @@ FIXTURE_METRICS = {
         window_rules=(metrics.DISJOINT_WEEKLY,),
         is_yes_no=True,
     ),
+    "baseline_metric": metrics.Metric(
+        name="baseline_metric",
+        source="baseline",
+        reducer=reducer("SUM(active_hours_sum)"),
+        window_rules=(metrics.CUMULATIVE_WEEKLY,),
+    ),
 }
 
 
-def experiment(slug, start_date, unit=CLIENT_UNIT, metric_names=()):
+def experiment(slug, start_date, unit=CLIENT_UNIT, metric_names=(), dataset=None):
     return Experiment(
         slug=slug,
         start_date=start_date,
@@ -101,6 +122,7 @@ def experiment(slug, start_date, unit=CLIENT_UNIT, metric_names=()):
             )
             for name in metric_names
         },
+        dataset=dataset,
     )
 
 
@@ -494,6 +516,36 @@ def test_by_unit_and_selecting_carry_the_runs_app_to_each_sub_run():
     assert run.selecting({"any-metric"}).app == "fenix"
 
 
+def test_by_dataset_carries_the_runs_app_to_each_sub_run_and_only_its_own_experiments():
+    beta = experiment(
+        "beta-slug",
+        AS_OF - datetime.timedelta(days=60),
+        FENIX_UNIT,
+        dataset="org_mozilla_firefox_beta",
+    )
+    release = experiment(
+        "release-slug",
+        AS_OF - datetime.timedelta(days=60),
+        FENIX_UNIT,
+        dataset="org_mozilla_firefox",
+    )
+    windows = cumulative_windows(2)
+    run = sql_generation.Run(
+        [beta, release],
+        {"beta-slug": windows, "release-slug": windows},
+        AS_OF,
+        COVARIATE_DAYS,
+        app="fenix",
+    )
+
+    sub_runs = run.by_dataset()
+
+    assert set(sub_runs) == {"org_mozilla_firefox", "org_mozilla_firefox_beta"}
+    assert sub_runs["org_mozilla_firefox_beta"].app == "fenix"
+    assert sub_runs["org_mozilla_firefox_beta"].slugs == ["beta-slug"]
+    assert sub_runs["org_mozilla_firefox"].slugs == ["release-slug"]
+
+
 def test_the_dedup_and_the_branch_cap_both_key_on_the_resolved_unit():
     # A unit seen on two branches is dropped, and the cap keeps a deterministic share of a branch.
     # Both have to be the randomized unit: applied to a client inside a group-randomized experiment
@@ -560,6 +612,115 @@ def test_a_run_whose_experiments_all_randomize_alike_stays_one_query_per_source(
     )
 
     assert set(queries) == {"clients_daily/client_id"}
+
+
+def test_a_source_templated_on_the_channel_is_split_into_one_query_per_dataset():
+    beta = experiment(
+        "beta-slug",
+        AS_OF - datetime.timedelta(days=60),
+        FENIX_UNIT,
+        ("baseline_metric",),
+        dataset="org_mozilla_firefox_beta",
+    )
+    release = experiment(
+        "release-slug",
+        AS_OF - datetime.timedelta(days=60),
+        FENIX_UNIT,
+        ("baseline_metric",),
+        dataset="org_mozilla_firefox",
+    )
+    windows = cumulative_windows(2)
+    run = sql_generation.Run(
+        [beta, release],
+        {"beta-slug": windows, "release-slug": windows},
+        AS_OF,
+        COVARIATE_DAYS,
+        app="fenix",
+    )
+
+    queries = sql_generation.build_queries(
+        run,
+        {"baseline_metric": named("baseline_metric")},
+        {},
+        {"baseline": MOBILE_BASELINE_SOURCE},
+        "a.cohort_table",
+    )
+
+    assert set(queries) == {
+        "baseline/client_id/org_mozilla_firefox",
+        "baseline/client_id/org_mozilla_firefox_beta",
+    }
+    beta_query = queries["baseline/client_id/org_mozilla_firefox_beta"]
+    release_query = queries["baseline/client_id/org_mozilla_firefox"]
+    assert "moz-fx-data-shared-prod.org_mozilla_firefox_beta.baseline" in beta_query
+    assert "moz-fx-data-shared-prod.org_mozilla_firefox.baseline" in release_query
+    assert "'beta-slug'" in beta_query and "'beta-slug'" not in release_query
+    assert "'release-slug'" in release_query and "'release-slug'" not in beta_query
+
+
+def test_a_source_with_no_channel_template_stays_one_query_across_datasets():
+    beta = experiment(
+        "beta-slug",
+        AS_OF - datetime.timedelta(days=60),
+        FENIX_UNIT,
+        ("active_hours",),
+        dataset="org_mozilla_firefox_beta",
+    )
+    release = experiment(
+        "release-slug",
+        AS_OF - datetime.timedelta(days=60),
+        FENIX_UNIT,
+        ("active_hours",),
+        dataset="org_mozilla_firefox",
+    )
+    windows = cumulative_windows(2)
+    run = sql_generation.Run(
+        [beta, release],
+        {"beta-slug": windows, "release-slug": windows},
+        AS_OF,
+        COVARIATE_DAYS,
+        app="fenix",
+    )
+
+    queries = sql_generation.build_queries(
+        run,
+        {"active_hours": named("active_hours")},
+        {},
+        {"clients_daily": CLIENTS_DAILY_SOURCE},
+        "a.cohort_table",
+    )
+
+    assert set(queries) == {"clients_daily/client_id"}
+    assert "'beta-slug'" in queries["clients_daily/client_id"]
+    assert "'release-slug'" in queries["clients_daily/client_id"]
+
+
+def test_is_channel_templated_reads_the_raw_from_expression_for_the_dataset_placeholder():
+    assert sql_generation.is_channel_templated(MOBILE_BASELINE_SOURCE) is True
+    assert sql_generation.is_channel_templated(CLIENTS_DAILY_SOURCE) is False
+    assert sql_generation.is_channel_templated(ACTIVE_USERS_SOURCE) is False
+
+
+def test_source_cte_renders_a_channel_templated_source_for_its_own_dataset():
+    rendered = sql_generation.source_cte(
+        MOBILE_BASELINE_SOURCE,
+        run_of({"a-slug": cumulative_windows(1)}, app="fenix"),
+        FENIX_UNIT,
+        dataset="org_mozilla_fenix",
+    )
+
+    assert "moz-fx-data-shared-prod.org_mozilla_fenix.baseline" in rendered
+    assert "org_mozilla_firefox.baseline" not in rendered
+
+
+def test_source_cte_with_no_dataset_reads_the_sources_own_default_rendering():
+    rendered = sql_generation.source_cte(
+        MOBILE_BASELINE_SOURCE,
+        run_of({"a-slug": cumulative_windows(1)}, app="fenix"),
+        FENIX_UNIT,
+    )
+
+    assert "moz-fx-data-shared-prod.org_mozilla_firefox.baseline" in rendered
 
 
 def test_a_source_used_only_at_one_unit_builds_no_query_for_the_other():
