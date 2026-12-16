@@ -76,14 +76,27 @@ class FakeLoadJob:
 
 
 class RecordingClient:
-    """Stands in for a BigQuery client, recording what a run loaded."""
+    """Stands in for a BigQuery client, recording what a run loaded.
+
+    `self.tables` simulates the live tables BigQuery would otherwise hold, so `ensure_table`'s
+    schema-widening check (`get_table`/`update_table`) has a table to read.
+    """
 
     def __init__(self):
         self.created = []
         self.loads = []
+        self.tables = {}
 
     def create_table(self, table, exists_ok=False):
         self.created.append(table)
+        name = f"{table.project}.{table.dataset_id}.{table.table_id}"
+        self.tables.setdefault(name, list(table.schema))
+        return table
+
+    def get_table(self, name):
+        return types.SimpleNamespace(schema=self.tables.get(name, []))
+
+    def update_table(self, table, fields):
         return table
 
     def load_table_from_json(self, rows, target, job_config=None):

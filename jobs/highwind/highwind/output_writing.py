@@ -17,9 +17,11 @@ import logging
 import math
 import pathlib
 import traceback
+import uuid
 from dataclasses import dataclass
 
 from gbstats.models.statistics import RatioStatistic
+from google.api_core.exceptions import Conflict, PreconditionFailed
 from google.cloud import bigquery
 from mozilla_nimbus_schemas.highwind import (
     HighwindAnalysis,
@@ -83,6 +85,11 @@ PARTITION_FIELD = "as_of_date"
 # as the corpus grows, since a partition holds every experiment analysed that day.
 CLUSTERING_FIELDS = ["experiment_slug"]
 
+# How long one run's staging table lives. `replace_rows_for_app` drops it itself once its merge
+# finishes, so this is a backstop for a run that dies before that drop runs, the same role
+# `sql_running.SCRATCH_TABLE_LIFETIME` plays for the cohort and unit-segments tables.
+STAGING_TABLE_LIFETIME = datetime.timedelta(days=1)
+
 # The results table, one row per (slug, metric, window, comparison). The descriptions are the
 # documentation of these columns, so they are carried into the table itself rather than kept here.
 RESULTS_SCHEMA = [
@@ -90,6 +97,15 @@ RESULTS_SCHEMA = [
         "as_of_date",
         "DATE",
         description="Run date the analysis was computed for. Partition column.",
+    ),
+    bigquery.SchemaField(
+        "app",
+        "STRING",
+        description=(
+            "App the experiment this row belongs to was analysed for, e.g. firefox_desktop, "
+            "fenix, firefox_ios. NULL for every row written before apps shared this table; "
+            "all of those are firefox_desktop's own, left untagged."
+        ),
     ),
     bigquery.SchemaField(
         "experiment_slug", "STRING", description="Experiment slug."
@@ -228,6 +244,15 @@ SUFFICIENT_STATS_SCHEMA = [
         "as_of_date",
         "DATE",
         description="Run date the aggregates were computed for. Partition column.",
+    ),
+    bigquery.SchemaField(
+        "app",
+        "STRING",
+        description=(
+            "App these aggregates were computed for. Joins to highwind_statistics_v1.app. NULL "
+            "for every row written before apps shared this table; all of those are "
+            "firefox_desktop's own, left untagged."
+        ),
     ),
     bigquery.SchemaField(
         "experiment_slug", "STRING", description="Experiment slug."
@@ -945,16 +970,17 @@ def build_error(experiment, problem):
     )
 
 
-def write_tables(client, as_of, results_by_slug, cells_by_slug, outputs):
-    """Both BigQuery tables for the whole run, in one write each.
+def write_tables(client, as_of, app, results_by_slug, cells_by_slug, outputs):
+    """Both BigQuery tables for the whole run, in one replace each.
 
     Once per run rather than once per experiment, and that is what makes a rerun safe. Every
     experiment's rows land in the same daily partition, so a per-experiment write can only append,
     and appending means a retried or backfilled run duplicates every row it already wrote. Airflow
     retries as a matter of course, so this would not be a rare case. Writing the run's rows together
-    lets the load replace the partition instead, which is idempotent by construction.
+    lets the replace below be scoped to this run once rather than once per experiment.
 
-    It also turns two load jobs per experiment into two for the whole run.
+    Several apps' runs now share these tables, one per app per day, so the replace is scoped to
+    this run's own `app` as well as its own date: see `replace_rows_for_app`.
     """
     ensure_table(client, outputs.results_table, RESULTS_SCHEMA)
     ensure_table(client, outputs.sufficient_stats_table, SUFFICIENT_STATS_SCHEMA)
@@ -964,6 +990,7 @@ def write_tables(client, as_of, results_by_slug, cells_by_slug, outputs):
             experiment_slug=slug,
             as_of_date=as_of.isoformat(),
             pipeline_version=PIPELINE_VERSION,
+            app=app,
         )
         for slug, results in results_by_slug.items()
         for result in results
@@ -977,13 +1004,14 @@ def write_tables(client, as_of, results_by_slug, cells_by_slug, outputs):
             window=window,
             segment=segment,
             branch=branch,
+            app=app,
         )
         for slug, cells in cells_by_slug.items()
         for (metric, window, segment, branch), stats in cells.items()
     ]
-    replace_partition(client, outputs.results_table, RESULTS_SCHEMA, results_rows, as_of)
-    replace_partition(
-        client, outputs.sufficient_stats_table, SUFFICIENT_STATS_SCHEMA, stats_rows, as_of
+    replace_rows_for_app(client, outputs.results_table, RESULTS_SCHEMA, results_rows, as_of, app)
+    replace_rows_for_app(
+        client, outputs.sufficient_stats_table, SUFFICIENT_STATS_SCHEMA, stats_rows, as_of, app
     )
     return len(results_rows), len(stats_rows)
 
@@ -1122,17 +1150,50 @@ def write_log_table(client, rows, outputs):
 
 
 def ensure_table(client, table, schema):
-    """Create `table` if it is not there yet, and leave it alone if it is.
+    """Create `table` if it is not there yet, and widen its live schema to match `schema` if it
+    already exists with fewer columns.
 
-    The job declares its own destinations because nothing else does, and because the load below
-    writes a single partition, which needs a table to write a partition of. Declaring the schema
-    here rather than inferring it also means a column's type and description are properties of the
-    code that fills them.
+    The job declares its own destinations because nothing else does. Declaring the schema here
+    rather than inferring it also means a column's type and description are properties of the
+    code that fills them. The widening step matters because `create_table(..., exists_ok=True)` is
+    a no-op against a table that already exists, so a live table otherwise keeps whatever columns
+    its first `CREATE TABLE` declared; `replace_rows_for_app`'s merge statement is plain DML,
+    which BigQuery never widens the way a load job's `ALLOW_FIELD_ADDITION` does, so a column this
+    job has since added (such as `app`) has to be added here before that statement can reference
+    it.
     """
     definition = bigquery.Table(table, schema=schema)
     definition.time_partitioning = bigquery.TimePartitioning(field=PARTITION_FIELD)
     definition.clustering_fields = CLUSTERING_FIELDS
     client.create_table(definition, exists_ok=True)
+    widen_table_schema(client, table, schema)
+
+
+def widen_table_schema(client, table, schema):
+    """Add to `table` whichever of `schema`'s fields it does not already have.
+
+    Only ever adds fields, and only ever nullable ones (every field this job has added has been
+    nullable): narrowing or retyping a live column would mean deciding what happens to the data
+    already in it, which this job has never needed to do.
+
+    `update_table` sends the `Table` object's own etag as a precondition, so two runs widening the
+    same table at once can have one lose with `Conflict` or `PreconditionFailed`: a benign race,
+    since both were trying to add the same fields. The loser re-reads the table and succeeds
+    quietly if every field it wanted is there now (the winner added them), and only re-raises if
+    one is still missing, which means the conflict was about something else.
+    """
+    live = client.get_table(table)
+    present = {field.name for field in live.schema}
+    missing = [field for field in schema if field.name not in present]
+    if not missing:
+        return
+    live.schema = list(live.schema) + missing
+    try:
+        client.update_table(live, ["schema"])
+    except (Conflict, PreconditionFailed):
+        refreshed_present = {field.name for field in client.get_table(table).schema}
+        if any(field.name not in refreshed_present for field in missing):
+            raise
 
 
 def append_rows(client, table, schema, rows):
@@ -1157,40 +1218,117 @@ def append_rows(client, table, schema, rows):
     client.load_table_from_json(rows, table, job_config=config).result()
 
 
-def replace_partition(client, table, schema, rows, as_of):
-    """Write `rows` as the entire contents of this run date's partition.
+def replace_rows_for_app(client, table, schema, rows, as_of, app):
+    """Replace this run's own (`as_of`, `app`) rows in `table`, and no other run's.
 
-    Replacing the partition rather than appending to it is what makes the job safe to rerun: the
-    second run of a date produces the same table as the first, where appending would double it. A
-    run with no rows leaves the partition untouched rather than emptying it, so a failed rerun
-    cannot destroy a good result.
+    Several apps now write the same daily partition, each on its own schedule, so a run can no
+    longer safely replace the whole partition the way a single-app `WRITE_TRUNCATE` load once did:
+    whichever app's run finished last would delete every other app's rows for the date along with
+    its own. This loads the run's rows into a scratch staging table, then runs one standalone
+    `MERGE` statement (`run_replace_merge`) that deletes and reinserts only this (`as_of`,
+    `app`)'s own rows.
 
-    The schema is passed explicitly and inference switched off. The client turns inference on by
-    itself for a WRITE_TRUNCATE with no schema, and inferring a schema per run is how a column
-    changes type between days. That is a live risk here rather than a theoretical one, because a
-    cell in the `error` or `not_started` state omits `point`, `lower`, `upper` and `theta`
-    entirely, so which columns appear at all varies with the day's mix of states.
+    A standalone mutating DML statement rather than a multi-statement `BEGIN`/`COMMIT`
+    transaction, deliberately: BigQuery allows only one live multi-statement transaction against a
+    table at a time and aborts a second one outright rather than queuing it, which three apps
+    finishing their runs close together would trigger routinely. A standalone statement queues
+    instead (up to 20 deep per table), and `MERGE` is already atomic on its own, so this still
+    happens or doesn't happen as a whole.
 
-    `schema_update_options=[ALLOW_FIELD_ADDITION]`, because `table` is not recreated by a code
-    change: `ensure_table`'s `create_table(..., exists_ok=True)` is a no-op against a table that
-    already exists, so a live table carries whatever schema its first `CREATE TABLE` declared,
-    not today's `schema` argument. The target here is a partition decorator
-    (`table$YYYYMMDD`), one of the two cases BigQuery allows `schema_update_options` on at all
-    (the other is a plain `WRITE_APPEND`); without it, a load whose declared schema adds a column
-    the live table does not have yet fails on the schema mismatch rather than widening the table.
-    Only ever adds nullable columns (every field this job has added has been nullable), which is
-    the one change `ALLOW_FIELD_ADDITION` permits; a required column would need a different plan.
+    A run with no rows leaves `table` untouched rather than emptying it, the same guarantee the
+    old partition replace made: a day can be simply too young to have matured any window.
     """
     if not rows:
         return
+    staging = staging_table_name(table, as_of)
+    load_staging_table(client, staging, schema, rows)
+    try:
+        run_replace_merge(client, table, schema, staging, as_of, app)
+    finally:
+        client.delete_table(staging, not_found_ok=True)
+
+
+def staging_table_name(table, as_of):
+    """Name one run's own staging table for `table`, uniquely to the run.
+
+    Two runs of one date can overlap (a different app, or a retry), and each materializes its own
+    staging table rather than sharing one, so a unique name per call is what keeps them from
+    truncating each other out from under the statement about to read one of them. Same uniqueness
+    scheme as `sql_running.cohort_table_name` (a per-call random suffix), though the dataset it
+    names the table in comes from `table` itself rather than a fixed constant, so it always lands
+    beside whichever table it is staging for.
+    """
+    dataset = table.rsplit(".", 1)[0]
+    date_part = as_of.isoformat().replace("-", "_")
+    return f"{dataset}.highwind_staging_{date_part}_{uuid.uuid4().hex[:8]}"
+
+
+def load_staging_table(client, staging, schema, rows):
+    """Create a fresh staging table under a short expiry, then load `rows` into it.
+
+    The expiry is set on the table definition itself, before the load runs, rather than added
+    afterwards: a pod killed any time after this point, mid-load or between the load finishing and
+    the caller's own drop, still leaves a table that expires in a day rather than one with no
+    expiry at all.
+    """
+    definition = bigquery.Table(staging, schema=schema)
+    definition.expires = datetime.datetime.now(datetime.timezone.utc) + STAGING_TABLE_LIFETIME
+    client.create_table(definition)
     config = bigquery.LoadJobConfig(
         write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
         autodetect=False,
         schema=schema,
-        schema_update_options=[bigquery.SchemaUpdateOption.ALLOW_FIELD_ADDITION],
     )
-    target = f"{table}${as_of.strftime('%Y%m%d')}"
-    client.load_table_from_json(rows, target, job_config=config).result()
+    client.load_table_from_json(rows, staging, job_config=config).result()
+
+
+def run_replace_merge(client, table, schema, staging, as_of, app):
+    """Insert `staging`'s rows into `table` and delete this run's own (`as_of`, `app`) rows that
+    aren't among them, in one standalone `MERGE` statement.
+
+    `ON FALSE` as the merge condition means every `staging` row counts as `NOT MATCHED` (so each
+    is inserted) and every `table` row counts as `NOT MATCHED BY SOURCE` (so the `WHEN NOT MATCHED
+    BY SOURCE` clause's own condition alone decides what gets deleted); BigQuery's own docs name
+    this the way to express an atomic delete-plus-insert in `MERGE`. Columns are named rather than
+    selected by position, because a column BigQuery added to the live table by appending it
+    (`widen_table_schema`) is not necessarily in the same position as the one the code declares.
+
+    The delete's condition carries the partition column (`T.as_of_date = @as_of_date`) directly in
+    the `WHEN NOT MATCHED BY SOURCE` clause alongside the app predicate, which BigQuery's docs on
+    updating partitioned tables confirm is what lets it prune to one partition instead of scanning
+    the whole table: pruning needs both the constant-false merge condition and the partition filter
+    living in the `WHEN` clause itself, not just anywhere in the statement.
+    """
+    columns = ", ".join(field.name for field in schema)
+    values = ", ".join(f"S.{field.name}" for field in schema)
+    sql = (
+        f"MERGE `{table}` T\n"
+        f"USING `{staging}` S\n"
+        "ON FALSE\n"
+        f"WHEN NOT MATCHED THEN INSERT ({columns}) VALUES ({values})\n"
+        "WHEN NOT MATCHED BY SOURCE AND T.as_of_date = @as_of_date "
+        f"AND {delete_predicate(app)} THEN DELETE"
+    )
+    job_config = bigquery.QueryJobConfig(
+        query_parameters=[
+            bigquery.ScalarQueryParameter("as_of_date", "DATE", as_of),
+            bigquery.ScalarQueryParameter("app", "STRING", app),
+        ]
+    )
+    client.query(sql, job_config=job_config).result()
+
+
+def delete_predicate(app):
+    """The app half of `run_replace_merge`'s delete condition, against the `T` alias.
+
+    Every row written before this job tagged rows with their own app is firefox_desktop's,
+    written with `app` left NULL, so firefox_desktop's own delete must also catch those untagged
+    rows or they would survive every rerun; any other app's rows have always carried their own
+    tag.
+    """
+    if app == discovery.DEFAULT_APP_NAME:
+        return "(T.app = @app OR T.app IS NULL)"
+    return "T.app = @app"
 
 
 def blob_name(slug):
