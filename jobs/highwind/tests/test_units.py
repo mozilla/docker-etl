@@ -1,5 +1,6 @@
 """Resolving a recipe's analysis unit, and refusing to invent one."""
 
+import pytest
 from metric_config_parser.aggregation_plan import AggregationSource
 
 from highwind import units
@@ -59,6 +60,42 @@ def test_a_unit_known_for_another_app_is_not_borrowed_for_this_one():
     assert units.resolve("firefox_ios", "normandy_id") is None
 
 
+@pytest.mark.parametrize("app", ["fenix", "firefox_ios"])
+def test_a_mobile_recipe_is_analysed_at_the_glean_client_id(app):
+    # Mobile has no profile groups, so every recipe randomizes on nimbus_id and is analysed at the
+    # Glean client id, read off the same column name on both the enrollment event and every source.
+    unit = units.resolve(app, "nimbus_id")
+
+    assert unit.kind == units.CLIENT_ID
+    assert unit.enrollment_column == "client_id"
+    assert unit.source_column(CLIENTS_DAILY) == "client_id"
+    assert unit.clustered_sample_id is True
+
+
+def test_mobile_has_no_other_randomization_unit():
+    assert units.resolve("fenix", "normandy_id") is None
+    assert units.resolve("fenix", "group_id") is None
+    assert units.resolve("firefox_ios", "normandy_id") is None
+    assert units.resolve("firefox_ios", "group_id") is None
+
+
+@pytest.mark.parametrize(
+    "app,table",
+    [
+        ("firefox_desktop", "mozdata.firefox_desktop.events_stream"),
+        ("fenix", "mozdata.fenix.events_stream"),
+        ("firefox_ios", "mozdata.firefox_ios.events_stream"),
+    ],
+)
+def test_enrollment_table_resolves_one_table_per_app(app, table):
+    assert units.enrollment_table(app) == table
+
+
+def test_an_app_with_no_enrollment_table_is_refused_rather_than_defaulted():
+    with pytest.raises(ValueError, match="no enrollment table known"):
+        units.enrollment_table("focus_android")
+
+
 def test_no_unit_column_is_also_a_metric_column():
     # The source CTE selects the unit column aliased to unit_id and then the metric columns, so a
     # column named by both would be selected twice under two names.
@@ -67,3 +104,10 @@ def test_no_unit_column_is_also_a_metric_column():
         assert column
         assert unit.enrollment_column
         assert column not in CLIENTS_DAILY.columns
+
+
+def test_every_analysis_unit_app_has_an_enrollment_table():
+    # Adding an app needs a row in both dicts (the module docstring says so), but nothing enforces
+    # the pairing: an app added to ANALYSIS_UNITS alone would pass every other test and only fail
+    # at run time, inside assignment_query, the first time that app is actually run.
+    assert {app for app, _ in units.ANALYSIS_UNITS} <= set(units.ENROLLMENT_TABLES)

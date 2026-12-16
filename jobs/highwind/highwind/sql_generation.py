@@ -44,7 +44,7 @@ import datetime
 import math
 import textwrap
 
-from . import discovery, metrics, segments
+from . import discovery, metrics, segments, units
 from .metrics import WinsorizeMode, winsorize_mode
 
 # The bucket a unit's pre-enrollment rows land in. The covariate is one fixed window rather than
@@ -123,11 +123,13 @@ class Run:
         covariate_days,
         sample_percent=None,
         segments_by_slug=None,
+        app=discovery.DEFAULT_APP_NAME,
     ):
         """Derive the run's bucket grid from the windows its experiments declare."""
         self.as_of = as_of
         self.covariate_days = covariate_days
         self.sample_percent = sample_percent
+        self.app = app
         # Only experiments with at least one matured window take part in the shared queries. A
         # younger one contributes no rows and would only widen the scan.
         self.experiments = [
@@ -186,6 +188,7 @@ class Run:
                 self.covariate_days,
                 self.sample_percent,
                 self.segments_by_slug,
+                self.app,
             )
             for unit in self.units
         }
@@ -209,6 +212,7 @@ class Run:
             self.covariate_days,
             self.sample_percent,
             self.segments_by_slug,
+            self.app,
         )
 
     @property
@@ -393,9 +397,14 @@ def assignment_query(run):
     """Each unit's branch and first enrollment date per slug, before any balancing.
 
     The enrollment event carries an id per unit the run could key on, and the resolved one is
-    selected per slug. Which id matters: a source table records a client as `client_id`, so
-    carrying the Glean id through instead would match nothing while still producing a full cohort,
-    and every metric would silently sum to zero rather than fail.
+    selected per slug (`units.AnalysisUnit.enrollment_column`). Which id matters: a source table
+    reads a different column name than the enrollment event does for some units (desktop's client
+    unit joins `events_stream.legacy_telemetry_client_id` to a source's own `client_id`), so
+    carrying the wrong one through would match nothing while still producing a full cohort, and
+    every metric would silently sum to zero rather than fail.
+
+    Read from `run.app`'s own `events_stream` table (`units.enrollment_table`), since every app's
+    enrollment events live in its own Glean namespace.
     """
     slugs = ", ".join(f"'{slug}'" for slug in run.slugs)
     columns = {unit.enrollment_column for unit in run.units}
@@ -420,7 +429,7 @@ def assignment_query(run):
               {id_columns},
               JSON_VALUE(event_extra, '$.branch') AS branch_slug,
               DATE(submission_timestamp) AS enrollment_date
-            FROM `mozdata.firefox_desktop.events_stream`
+            FROM `{units.enrollment_table(run.app)}`
             WHERE DATE(submission_timestamp)
                   BETWEEN '{run.earliest_start()}' AND '{run.as_of}'
               AND event_category = 'nimbus_events'

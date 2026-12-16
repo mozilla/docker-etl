@@ -122,6 +122,7 @@ def run_daily_job(
             COVARIATE_DAYS,
             segments_by_slug=segment_names_by_slug,
             sample_percent=sample_percent,
+            app=app,
         )
 
         (
