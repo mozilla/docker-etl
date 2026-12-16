@@ -176,7 +176,7 @@ class Hackbot:
         self,
         request: CreateRequest,
     ) -> RunRef:
-        body = request.model_dump(mode="json")
+        body = request.model_dump(mode="json", exclude_none=True)
         body.pop("agent")
         if self.config.allow_writes:
             resp = self._request(

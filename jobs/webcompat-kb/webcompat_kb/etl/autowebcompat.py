@@ -190,6 +190,7 @@ class AutowebcompatRequest(CreateRequest):
     model: Optional[str] = None
     max_turns: Optional[int] = None
     effort: Optional[str] = None
+    runner: Optional[str] = None
 
 
 class AutowebcompatReproRequest(AutowebcompatRequest):
@@ -1330,7 +1331,9 @@ class ReproTask(HackbotTask):
 
     def get_request_data(self, request: ScheduleRequest) -> AutowebcompatReproRequest:
         return AutowebcompatReproRequest(
-            agent=self.agent, bug_data=request.request_data.model_dump_json()
+            agent=self.agent,
+            bug_data=request.request_data.model_dump_json(),
+            runner="android",
         )
 
     def create_new(
@@ -1671,7 +1674,9 @@ class DiagnosisTask(HackbotTask):
         self, request: ScheduleRequest
     ) -> AutowebcompatDiagnosisRequest:
         bug_info = DiagnosisBugInfo.model_validate(request.request_data.model_dump())
-        return AutowebcompatDiagnosisRequest(agent=self.agent, bug_id=bug_info.number)
+        return AutowebcompatDiagnosisRequest(
+            agent=self.agent, bug_id=bug_info.number, runner="android"
+        )
 
     def create_new(self) -> Mapping[str, Sequence[ScheduledRun]]:
         source_key = self.key("bugzilla", "diagnose-flag")
