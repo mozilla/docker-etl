@@ -104,15 +104,15 @@ def run_daily_job(
         (
             metrics_by_slug, ratios_by_slug, resolved_metrics, resolved_ratios, sources,
         ) = resolve_run_metrics(experiments, configs, app)
+        metrics_by_slug = {
+            experiment.slug: (*metrics_by_slug[experiment.slug], *ratios_by_slug[experiment.slug])
+            for experiment in experiments
+        }
         segment_names_by_slug, resolved_segments, segment_sources = resolve_run_segments(
             experiments, configs, app
         )
         windows_by_slug = {
-            experiment.slug: run_windows(
-                experiment,
-                as_of,
-                (*metrics_by_slug[experiment.slug], *ratios_by_slug[experiment.slug]),
-            )
+            experiment.slug: run_windows(experiment, as_of, metrics_by_slug[experiment.slug])
             for experiment in experiments
         }
         run = sql_generation.Run(
@@ -616,18 +616,18 @@ def report_progress(summary, done, total):
 
 
 def analyze_experiment(
-    experiment, windows, metrics, cells, shared_failure, segment_names=(discovery.ALL_ENROLLED,),
-    segment_failures=None,
+    experiment, windows, metrics, cells, shared_failure,
+    segment_names=(discovery.ALL_ENROLLED,), segment_failures=None,
 ):
     """One experiment's statistics, from cells the shared scan already produced.
 
     Wrapped so a failure is recorded against this experiment's cells and the loop continues. The
     unit of isolation is the experiment because that is the unit a user reads: one experiment whose
     statistics blow up should not cost the others their results. `metrics` is this experiment's own
-    resolved list, not the run's full set: two experiments can ask for different metrics.
-    `segment_names` is this experiment's own full segment set, `all_enrolled` first, the same way.
-    `segment_failures` maps one of those names to the error its own data source hit, so that
-    segment's cells record it instead of reading as `not_started`.
+    resolved list, already combined with its ratios by the caller, not the run's full set: two
+    experiments can ask for different metrics. `segment_names` is this experiment's own full segment
+    set, `all_enrolled` first, the same way. `segment_failures` maps one of those names to the error
+    its own data source hit, so that segment's cells record it instead of reading as `not_started`.
     """
     try:
         if shared_failure is not None:
