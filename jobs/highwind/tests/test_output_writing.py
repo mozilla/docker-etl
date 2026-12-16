@@ -1224,6 +1224,35 @@ def test_a_ratio_branch_value_is_its_ratio_of_sums_when_the_covariate_is_entirel
     assert values[2] == ("treatment-b", None)
 
 
+def test_a_ratio_branch_value_is_empty_for_every_branch_when_one_cannot_be_adjusted():
+    # The reference branch has real pre-period data (VARYING_COVARIATE_RECORDS), so the window's
+    # pooled theta is non-zero, but treatment-a's own pre-period denominator sum is zero. The
+    # comparisons this run actually computed (via compute_statistics, not a hand-built result)
+    # must come back as errors for every branch, and the branch values display path must leave
+    # every branch empty rather than showing an adjusted control recentred against a collapsed
+    # treatment-a.
+    cells = {
+        ("ad_click_rate", "cumu:1", "all_enrolled", "control"): ratio_cell_from_records(
+            VARYING_COVARIATE_RECORDS
+        ),
+        ("ad_click_rate", "cumu:1", "all_enrolled", "treatment-a"): ratio_cell_from_records(
+            NO_PRE_DATA_RECORDS
+        ),
+    }
+    window = discovery.window_at({"kind": "cumulative", "length": 7}, 1)
+    results = gbstats_compute.compute_statistics(THREE_ARMS, [RATIO_METRIC], [window], cells)
+
+    analysis = build(experiment=THREE_ARMS, metrics=[RATIO_METRIC], results=results, cells=cells)
+
+    comparisons = windows_of(analysis, "ad_click_rate")[0].comparisons
+    assert all(comparison.state.value == "error" for comparison in comparisons)
+    assert values_of(windows_of(analysis, "ad_click_rate")[0]) == [
+        ("control", None),
+        ("treatment-a", None),
+        ("treatment-b", None),
+    ]
+
+
 def test_a_ratio_branch_values_recentring_cancels_out_when_both_branches_share_a_cell():
     # Both branches share the exact same cell, so whatever theta is fitted, the recentring by the
     # pooled pre-period ratio must cancel it out and leave each branch at its own raw ratio. It

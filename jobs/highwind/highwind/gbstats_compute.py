@@ -70,6 +70,18 @@ class GbstatsError(Exception):
     """
 
 
+class UnadjustableBranchesError(Exception):
+    """A ratio's pooled theta carries a real adjustment, but one or more reporting branches has
+    no pre-enrollment denominator to adjust against.
+
+    `RegressionAdjustedRatioStatistic.mean` and `.variance` collapse to zero for such a branch at
+    any theta (see `adjusted_ratio`), so adjusting the other branches while that one collapses
+    would compare an adjusted estimate against one that is not on the same basis. Raised rather
+    than left to surface as a degenerate interval, so every cell in the window reads as the
+    precondition failure it is instead of a number that looks like an answer.
+    """
+
+
 def compute_statistics(
     experiment, metrics, windows, cells, failure=None, segments=(discovery.ALL_ENROLLED,),
     segment_failures=None,
@@ -130,15 +142,28 @@ def window_theta(experiment, metric, window, cells, segment=discovery.ALL_ENROLL
     A ratio's slope is fitted the same way, pooled over branches, but from
     `pooled_theta_ratio`'s delta-method quantities rather than `pooled_theta`'s raw sums: a ratio's
     covariate is itself a ratio, so there is no single pre-period scalar to pool directly.
+
+    A ratio whose pooled theta carries a real adjustment but whose reporting branches do not all
+    have a covariate to adjust raises `UnadjustableBranchesError` rather than returning a theta
+    that some of those branches cannot use; `compute_statistics` turns that into an `error` cell
+    for the whole window, the same way it already does for a theta that failed to fit at all.
     """
     reported = [
-        cells[(metric.name, window.label, segment, branch)]
+        (branch, cells[(metric.name, window.label, segment, branch)])
         for branch in experiment.branches
         if (metric.name, window.label, segment, branch) in cells
     ]
     if isinstance(metric, Ratio):
-        return pooled_theta_ratio(reported)
-    return pooled_theta(reported)
+        theta = pooled_theta_ratio([cell for _, cell in reported])
+        if abs(theta) >= ZERO_TOLERANCE:
+            unadjustable = [branch for branch, cell in reported if cell["pre_sum_d"] == 0]
+            if unadjustable:
+                raise UnadjustableBranchesError(
+                    "covariate adjustment not possible for branch(es) "
+                    f"{', '.join(unadjustable)}: no pre-enrollment denominator"
+                )
+        return theta
+    return pooled_theta([cell for _, cell in reported])
 
 
 def compute_cell(experiment, metric, window, segment, branch, cells, theta, failure):

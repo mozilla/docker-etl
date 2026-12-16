@@ -673,6 +673,32 @@ def test_a_ratio_metric_with_no_pre_period_data_at_all_still_produces_an_interva
     assert treatment["lower"] < treatment["point"] < treatment["upper"]
 
 
+def test_a_ratio_window_errors_for_every_branch_when_one_cannot_be_adjusted():
+    # The reference branch has real pre-period data (REFERENCE_RECORDS), so the pooled theta is
+    # non-zero, but treatment-a's own pre-period denominator sum is zero: adjusting it at that
+    # theta would collapse to RegressionAdjustedRatioStatistic's zero mean and variance rather
+    # than a comparable estimate. Every branch's cell for the window (including treatment-b,
+    # which reported nothing at all) must read the precondition failure rather than mix an
+    # adjusted branch against a collapsed one.
+    cells = {
+        ("ad_click_rate", "cumu:1", "all_enrolled", "control"): ratio_branch(REFERENCE_RECORDS),
+        ("ad_click_rate", "cumu:1", "all_enrolled", "treatment-a"): ratio_branch(
+            TREATMENT_NO_PRE_DATA_RECORDS
+        ),
+    }
+
+    results = {
+        result["branch"]: result
+        for result in gbstats_compute.compute_statistics(EXPERIMENT, [RATIO], WINDOWS, cells)
+    }
+
+    assert results["treatment-a"]["state"] == gbstats_compute.ERROR
+    assert "treatment-a" in results["treatment-a"]["error"]
+    assert "no pre-enrollment denominator" in results["treatment-a"]["error"]
+    assert results["treatment-b"]["state"] == gbstats_compute.ERROR
+    assert "treatment-a" in results["treatment-b"]["error"]
+
+
 def test_a_ratio_cell_below_the_minimum_units_is_insufficient_data():
     cells = {
         ("ad_click_rate", "cumu:1", "all_enrolled", "control"): ratio_branch(REFERENCE_RECORDS),
