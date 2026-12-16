@@ -41,11 +41,18 @@ MIN_UNITS = 2
 # See `tuning_parameter` for why it is quantised at all.
 TUNING_GRID = 10
 
-# Treated as zero rather than requiring an exact match: a pre-period variance or a fitted theta
-# this close to zero is indistinguishable from zero given the rounding a BigQuery sum of many rows
-# can carry, and matches the tolerance gbstats' own `create_theta_adjusted_statistics` applies to a
-# ratio's fitted theta before deciding whether to fall back to an unadjusted estimate.
 ZERO_TOLERANCE = 1e-8
+
+
+def near_zero(value):
+    """Whether `value` is close enough to zero to treat as zero rather than requiring an exact
+    match: a pre-period variance, a fitted theta, or a pre-period denominator this close to zero
+    is indistinguishable from zero given the rounding a BigQuery sum of many rows can carry, and
+    matches the tolerance gbstats' own `create_theta_adjusted_statistics` applies to a ratio's
+    fitted theta before deciding whether to fall back to an unadjusted estimate.
+    """
+    return abs(value) < ZERO_TOLERANCE
+
 
 ERROR = "error"
 NOT_STARTED = "not_started"
@@ -155,8 +162,10 @@ def window_theta(experiment, metric, window, cells, segment=discovery.ALL_ENROLL
     ]
     if isinstance(metric, Ratio):
         theta = pooled_theta_ratio([cell for _, cell in reported])
-        if abs(theta) >= ZERO_TOLERANCE:
-            unadjustable = [branch for branch, cell in reported if cell["pre_sum_d"] == 0]
+        if not near_zero(theta):
+            unadjustable = [
+                branch for branch, cell in reported if near_zero(cell["pre_sum_d"])
+            ]
             if unadjustable:
                 raise UnadjustableBranchesError(
                     "covariate adjustment not possible for branch(es) "
@@ -381,7 +390,8 @@ def tuning_parameter(units_in_test):
 def pooled_theta(branches):
     """Fit the CUPED slope, cov(pre, post) / var(pre), pooled over the branches passed in.
 
-    Falls back to no adjustment when the covariate has no variance, rather than dividing by zero.
+    Falls back to no adjustment when the pooled pre-period variance is at or below zero, rather
+    than dividing by zero or by a sliver of rounding noise either side of it.
     """
     n = sum(branch["n"] for branch in branches)
     if n < 2:
@@ -391,7 +401,7 @@ def pooled_theta(branches):
     pre_variance = (
         sum(branch["pre_sum_squares"] for branch in branches) - sum_pre * sum_pre / n
     ) / (n - 1)
-    if pre_variance <= 0:
+    if pre_variance < 0 or near_zero(pre_variance):
         return 0.0
     covariance = (
         sum(branch["sum_x_pre"] for branch in branches) - sum_pre * sum_post / n
@@ -411,7 +421,7 @@ def pooled_theta_ratio(branches):
         return 0.0
     statistics = [adjusted_ratio(branch, theta=1) for branch in branches]
     var_pre_total = sum(statistic.var_pre for statistic in statistics)
-    if var_pre_total <= ZERO_TOLERANCE:
+    if var_pre_total < 0 or near_zero(var_pre_total):
         return 0.0
     covariance_total = sum(statistic.covariance for statistic in statistics)
     return -covariance_total / var_pre_total
@@ -452,7 +462,7 @@ def adjusted_ratio(cell, theta):
     own tolerance avoids that: gbstats' own `create_theta_adjusted_statistics` reverts to the same
     plain statistic for a ratio whose fitted theta is this close to zero, for the same reason.
     """
-    if abs(theta) < ZERO_TOLERANCE:
+    if near_zero(theta):
         return unadjusted_ratio(cell)
     return RegressionAdjustedRatioStatistic(
         n=cell["n"],

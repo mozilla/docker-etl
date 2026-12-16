@@ -763,7 +763,9 @@ def branch_means(experiment, metric, window, cells, segment):
         if is_ratio:
             pre_d_total = sum(cell["pre_sum_d"] for cell in reported)
             pooled_pre = (
-                sum(cell["pre_sum_m"] for cell in reported) / pre_d_total if pre_d_total else 0.0
+                0.0
+                if gbstats_compute.near_zero(pre_d_total)
+                else sum(cell["pre_sum_m"] for cell in reported) / pre_d_total
             )
         else:
             pooled_pre = sum(cell["pre_sum"] for cell in reported) / sum(

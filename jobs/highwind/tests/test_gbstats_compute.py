@@ -246,10 +246,38 @@ def test_cells_with_no_interval_carry_no_absolute_interval_either():
     assert not any("absolute" in result for result in results)
 
 
+def test_near_zero_treats_a_value_within_tolerance_as_zero():
+    assert gbstats_compute.near_zero(0.0) is True
+    assert gbstats_compute.near_zero(1e-9) is True
+    assert gbstats_compute.near_zero(-1e-9) is True
+    assert gbstats_compute.near_zero(gbstats_compute.ZERO_TOLERANCE * 1.5) is False
+    assert gbstats_compute.near_zero(-gbstats_compute.ZERO_TOLERANCE * 1.5) is False
+
+
 def test_theta_is_zero_when_the_covariate_never_moves():
     flat = dict(n=40, sum=40.0, sum_squares=80.0, pre_sum=0.0, pre_sum_squares=0.0, sum_x_pre=0.0)
 
     assert gbstats_compute.pooled_theta([flat, flat]) == 0.0
+
+
+def test_theta_is_zero_when_the_pre_period_variance_is_a_rounding_sized_residue():
+    # A real but vanishingly small spread in the covariate, not exactly flat: the unrounded
+    # variance is about 6.7e-9, under ZERO_TOLERANCE, so near_zero must still catch it and fall
+    # back to no adjustment rather than dividing by a sliver of rounding noise.
+    pre = [1.0, 1.0001, 0.9999, 1.0]
+    n = len(pre)
+    cell = dict(
+        n=n,
+        sum=40.0,
+        sum_squares=410.0,
+        pre_sum=sum(pre),
+        pre_sum_squares=sum(value * value for value in pre),
+        sum_x_pre=100.0,
+    )
+    variance = (cell["pre_sum_squares"] - cell["pre_sum"] ** 2 / n) / (n - 1)
+    assert 0 < variance < gbstats_compute.ZERO_TOLERANCE
+
+    assert gbstats_compute.pooled_theta([cell]) == 0.0
 
 
 def test_theta_is_the_slope_of_the_metric_on_the_covariate():
