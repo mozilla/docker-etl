@@ -1049,7 +1049,11 @@ def test_a_branch_value_is_its_mean_when_the_covariate_carries_no_adjustment():
     ]
 
 
-def test_a_branch_value_is_adjusted_by_the_windows_pooled_covariate_slope():
+def test_a_branch_values_recentring_cancels_out_when_both_branches_share_a_cell():
+    # Both branches share the exact same cell, so whatever theta is fitted, the recentring by the
+    # pooled pre-period mean must cancel it out and leave each branch at its own raw mean. It does
+    # not on its own show that a difference between branches is adjusted for; see
+    # test_a_branch_value_is_adjusted_by_the_windows_pooled_covariate_slope for that.
     analysis = build(
         results=[result("active_hours", 1, "cumulative", "forming", point=0.0, lower=-1.0,
                         upper=1.0)],
@@ -1062,6 +1066,46 @@ def test_a_branch_value_is_adjusted_by_the_windows_pooled_covariate_slope():
     [(_, reference), (_, treatment)] = values_of(windows_of(analysis, "active_hours")[0])
     assert reference == pytest.approx(2.0)
     assert treatment == pytest.approx(2.0)
+
+
+def test_a_branch_value_is_adjusted_by_the_windows_pooled_covariate_slope():
+    control = dict(
+        n=4, sum=14.0, sum_squares=54.0, pre_sum=6.0, pre_sum_squares=10.0, sum_x_pre=23.0
+    )
+    treatment = dict(
+        n=4, sum=38.0, sum_squares=374.0, pre_sum=15.0, pre_sum_squares=59.0, sum_x_pre=147.0
+    )
+    analysis = build(
+        results=[result("active_hours", 1, "cumulative", "forming", point=0.0, lower=-1.0,
+                        upper=1.0)],
+        cells={
+            ("active_hours", "cumu:1", "all_enrolled", "control"): control,
+            ("active_hours", "cumu:1", "all_enrolled", "treatment"): treatment,
+        },
+    )
+
+    n = control["n"] + treatment["n"]
+    sum_post = control["sum"] + treatment["sum"]
+    sum_pre = control["pre_sum"] + treatment["pre_sum"]
+    pre_variance = (
+        control["pre_sum_squares"] + treatment["pre_sum_squares"] - sum_pre * sum_pre / n
+    ) / (n - 1)
+    covariance = (
+        control["sum_x_pre"] + treatment["sum_x_pre"] - sum_pre * sum_post / n
+    ) / (n - 1)
+    theta = covariance / pre_variance
+    pooled_pre_mean = sum_pre / n
+
+    def adjusted(cell):
+        return cell["sum"] / cell["n"] - theta * (cell["pre_sum"] / cell["n"] - pooled_pre_mean)
+
+    [(_, reference_value), (_, treatment_value)] = values_of(
+        windows_of(analysis, "active_hours")[0]
+    )
+    assert reference_value == pytest.approx(adjusted(control))
+    assert treatment_value == pytest.approx(adjusted(treatment))
+    assert reference_value != pytest.approx(control["sum"] / control["n"])
+    assert treatment_value != pytest.approx(treatment["sum"] / treatment["n"])
 
 
 def test_a_branch_value_stays_on_the_metrics_scale_when_the_pre_periods_differ():
