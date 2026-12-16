@@ -373,3 +373,95 @@ def test_sufficient_stats_leaves_an_off_cells_winsorize_columns_as_the_null_the_
     assert stats["post_winsorize_threshold"] is None
     assert stats["pre_winsorize_threshold"] is None
     assert stats["clipped_share"] is None
+
+
+def test_sufficient_stats_carries_the_ratio_columns_through():
+    row = {
+        "n": 10,
+        "sum": 5.0,
+        "sum_squares": 5.0,
+        "pre_sum": 4.0,
+        "pre_sum_squares": 4.0,
+        "sum_x_pre": 3.0,
+        "winsorize_mode": "off",
+        "post_winsorize_threshold": None,
+        "pre_winsorize_threshold": None,
+        "clipped_share": None,
+        "sum_m": 1.0,
+        "sum_m_squares": 2.0,
+        "sum_d": 3.0,
+        "sum_d_squares": 4.0,
+        "sum_m_d": 5.0,
+        "pre_sum_m": 6.0,
+        "pre_sum_m_squares": 7.0,
+        "pre_sum_d": 8.0,
+        "pre_sum_d_squares": 9.0,
+        "pre_sum_m_d": 10.0,
+        "sum_m_post_m_pre": 11.0,
+        "sum_d_post_d_pre": 12.0,
+        "sum_m_post_d_pre": 13.0,
+        "sum_m_pre_d_post": 14.0,
+    }
+
+    stats = sql_running.sufficient_stats(row)
+
+    assert stats["sum_m"] == 1.0
+    assert stats["sum_m_squares"] == 2.0
+    assert stats["sum_d"] == 3.0
+    assert stats["sum_d_squares"] == 4.0
+    assert stats["sum_m_d"] == 5.0
+    assert stats["pre_sum_m"] == 6.0
+    assert stats["pre_sum_m_squares"] == 7.0
+    assert stats["pre_sum_d"] == 8.0
+    assert stats["pre_sum_d_squares"] == 9.0
+    assert stats["pre_sum_m_d"] == 10.0
+    assert stats["sum_m_post_m_pre"] == 11.0
+    assert stats["sum_d_post_d_pre"] == 12.0
+    assert stats["sum_m_post_d_pre"] == 13.0
+    assert stats["sum_m_pre_d_post"] == 14.0
+
+
+def test_sufficient_stats_leaves_a_mean_cells_ratio_columns_as_the_null_the_row_carried():
+    row = {
+        "n": 10,
+        "sum": 5.0,
+        "sum_squares": 5.0,
+        "pre_sum": 4.0,
+        "pre_sum_squares": 4.0,
+        "sum_x_pre": 3.0,
+        "winsorize_mode": "off",
+        "post_winsorize_threshold": None,
+        "pre_winsorize_threshold": None,
+        "clipped_share": None,
+        "sum_m": None,
+        "sum_m_squares": None,
+        "sum_d": None,
+        "sum_d_squares": None,
+        "sum_m_d": None,
+        "pre_sum_m": None,
+        "pre_sum_m_squares": None,
+        "pre_sum_d": None,
+        "pre_sum_d_squares": None,
+        "pre_sum_m_d": None,
+        "sum_m_post_m_pre": None,
+        "sum_d_post_d_pre": None,
+        "sum_m_post_d_pre": None,
+        "sum_m_pre_d_post": None,
+    }
+
+    stats = sql_running.sufficient_stats(row)
+
+    assert stats["sum_m"] is None
+    assert stats["sum_m_squares"] is None
+    assert stats["sum_d"] is None
+    assert stats["sum_d_squares"] is None
+    assert stats["sum_m_d"] is None
+    assert stats["pre_sum_m"] is None
+    assert stats["pre_sum_m_squares"] is None
+    assert stats["pre_sum_d"] is None
+    assert stats["pre_sum_d_squares"] is None
+    assert stats["pre_sum_m_d"] is None
+    assert stats["sum_m_post_m_pre"] is None
+    assert stats["sum_d_post_d_pre"] is None
+    assert stats["sum_m_post_d_pre"] is None
+    assert stats["sum_m_pre_d_post"] is None
