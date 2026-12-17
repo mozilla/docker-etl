@@ -1299,8 +1299,8 @@ def run_replace_merge(client, table, schema, staging, as_of, app):
     the whole table: pruning needs both the constant-false merge condition and the partition filter
     living in the `WHEN` clause itself, not just anywhere in the statement.
     """
-    columns = ", ".join(field.name for field in schema)
-    values = ", ".join(f"S.{field.name}" for field in schema)
+    columns = ", ".join(f"`{field.name}`" for field in schema)
+    values = ", ".join(f"S.`{field.name}`" for field in schema)
     sql = (
         f"MERGE `{table}` T\n"
         f"USING `{staging}` S\n"

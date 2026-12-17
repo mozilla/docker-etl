@@ -296,6 +296,19 @@ def test_each_tables_replace_is_one_standalone_merge_with_an_insert_and_a_delete
         assert sql.rstrip().endswith("THEN DELETE")
 
 
+def test_the_merge_quotes_every_column_so_reserved_words_like_window_are_valid():
+    client = RecordingClient()
+
+    write_one_run(client)
+
+    stats_sql = next(
+        sql for sql, _ in client.queries if output_writing.SUFFICIENT_STATS_TABLE in sql
+    )
+    assert "`window`" in stats_sql
+    assert "S.`window`" in stats_sql
+    assert ", window," not in stats_sql
+
+
 def test_the_delete_is_scoped_to_this_runs_own_date_and_pruned_to_its_partition():
     client = RecordingClient()
 
