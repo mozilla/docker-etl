@@ -1,8 +1,10 @@
 """SECTION 2: SQL GENERATION.
 
-One query per (source table, analysis unit) for the WHOLE RUN, not per experiment. Each returns
-per-branch sufficient statistics in long format, one row per (slug, branch, window, metric), so the
-result's width is fixed no matter how many experiments, metrics or windows a run covers.
+One query per (source table, analysis unit) for the WHOLE RUN, not per experiment, or one query per
+(source table, analysis unit, channel dataset) where the source is templated on the experiment's
+own channel (`build_queries`'s `is_channel_templated`). Each returns per-branch sufficient
+statistics in long format, one row per (slug, branch, window, metric), so the result's width is
+fixed no matter how many experiments, metrics or windows a run covers.
 
 Each source is read once per unit, over the union of that unit's experiments' date ranges, and
 grouped by slug. Those ranges overlap almost entirely, so reading per experiment would read the same
@@ -191,6 +193,29 @@ class Run:
                 self.app,
             )
             for unit in self.units
+        }
+
+    def by_dataset(self):
+        """Split into one sub-run per experiment dataset, each covering only that dataset's
+        experiments.
+
+        Used to bound a templated source's query to one channel at a time: a beta or nightly
+        experiment's own dataset (`discovery.Experiment.dataset`), never the release dataset its
+        source's `from_expression` renders by default. A non-templated source never calls this,
+        so a run whose experiments carry no useful dataset split (desktop, or a single channel)
+        pays nothing extra.
+        """
+        return {
+            dataset: Run(
+                [experiment for experiment in self.experiments if experiment.dataset == dataset],
+                self.windows_by_slug,
+                self.as_of,
+                self.covariate_days,
+                self.sample_percent,
+                self.segments_by_slug,
+                self.app,
+            )
+            for dataset in sorted({experiment.dataset for experiment in self.experiments})
         }
 
     def selecting(self, metric_names):
@@ -469,9 +494,11 @@ def enrollment_unit_id(run):
 def build_queries(
     run, resolved_metrics, resolved_ratios, sources, cohort_table, unit_segments_table=None
 ):
-    """One SQL string per (source table, analysis unit) that has something to compute.
+    """One SQL string per (source table, analysis unit) that has something to compute, or per
+    (source table, analysis unit, dataset) where the source is templated on the experiment's
+    channel.
 
-    Keyed by both, because a run whose experiments randomize on different units reads each source
+    Keyed by unit, because a run whose experiments randomize on different units reads each source
     once per unit and the two are separate queries with separate costs. Scoped to each unit's own
     experiments: a source whose metrics only ever appear at a different unit contributes no group
     for this one, so that (source, unit) pair is skipped rather than scanned for metrics nothing
@@ -480,6 +507,14 @@ def build_queries(
     not read or joined back to the start of an older experiment sharing its unit that never
     selected it. `sources` is the aggregation plan's resolved source definitions, keyed by the
     same source names as `resolved_metrics`' own `.source` field.
+
+    A mobile Glean source is templated on its channel's dataset (`is_channel_templated`): its
+    `from_expression` reads whatever dataset the plan resolved it for by default (release), which
+    would read the wrong tables for a beta or nightly experiment. Such a source is split one more
+    time, by `Run.by_dataset`, into one query per dataset among the experiments selecting it here,
+    each rendered against its own dataset (`build_source_query`'s own `dataset` argument). A
+    source with no template is never split, so its query and the unit it is scoped to are exactly
+    what they were before channel datasets existed.
 
     A resolved ratio's numerator and denominator are added to the source's own metrics even when no
     experiment asked for either by name, since `unit_windows_cte` has to compute their per-unit
@@ -518,21 +553,55 @@ def build_queries(
             source_names = {metric.name for metric in source_metrics} | {
                 ratio.name for ratio in source_ratios
             }
-            queries[f"{source}/{unit.kind}"] = build_source_query(
-                unit_run.selecting(source_names),
-                source,
-                source_metrics,
-                source_ratios,
-                sources[source],
-                cohort_table,
-                unit,
-                unit_segments_table,
+            source_definition = sources[source]
+            selecting_run = unit_run.selecting(source_names)
+            datasets = (
+                selecting_run.by_dataset()
+                if is_channel_templated(source_definition)
+                else {None: selecting_run}
             )
+            for dataset, dataset_run in datasets.items():
+                key = f"{source}/{unit.kind}"
+                if dataset is not None:
+                    key = f"{key}/{dataset}"
+                queries[key] = build_source_query(
+                    dataset_run,
+                    source,
+                    source_metrics,
+                    source_ratios,
+                    source_definition,
+                    cohort_table,
+                    unit,
+                    unit_segments_table,
+                    dataset,
+                )
     return queries
 
 
+def is_channel_templated(source_definition):
+    """Whether `source_definition`'s SQL depends on which dataset it reads, i.e. a mobile Glean
+    source templated on the experiment's own channel (`discovery.Experiment.dataset`).
+
+    Checked on the raw `from_expression_template` rather than the already-rendered
+    `from_expression`, since the rendered form is only ever the default channel's dataset baked in
+    and gives no sign a template exists at all. A desktop source carries a template too (metric-
+    config-parser sets it to the same unrendered expression unconditionally), but one with no
+    `{dataset}` placeholder in it renders identically for every dataset, so it is never split.
+    """
+    template = source_definition.from_expression_template
+    return template is not None and "{dataset}" in template
+
+
 def build_source_query(
-    run, source, metrics, ratios, source_definition, cohort_table, unit, unit_segments_table=None
+    run,
+    source,
+    metrics,
+    ratios,
+    source_definition,
+    cohort_table,
+    unit,
+    unit_segments_table=None,
+    dataset=None,
 ):
     """Build the full query for one source: cohort, per-slug facts, rows, stages, rollup.
 
@@ -545,6 +614,9 @@ def build_source_query(
     as the bare literal `['all_enrolled']` with no join at all. `ratios` is this source's own
     resolved ratios, which `source_rollup` unions in beside the ordinary metric rollup only when it
     is non-empty, the same way the two CTEs above stay out of a query that does not need them.
+    `dataset` is this query's own channel, passed through to `source_cte` unchanged; `None` for the
+    ordinary single-query path (`build_queries`), which is what keeps a non-templated source's SQL
+    exactly what it was before channel datasets existed.
     """
     quantiles = reference_quantiles_cte(metrics, run)
     quantiles_block = (
@@ -572,7 +644,7 @@ def build_source_query(
         {_indent(run.experiment_meta_cte())}
         ),
         source_rows AS (
-        {_indent(source_cte(source_definition, run, unit))}
+        {_indent(source_cte(source_definition, run, unit, dataset))}
         ),
         bucket_totals AS (
         {_indent(bucket_totals_cte(metrics, run))}
@@ -876,7 +948,7 @@ def segment_units_query(cohort_table, unit_segments_table):
     """).strip()
 
 
-def source_cte(source_definition, run, unit):
+def source_cte(source_definition, run, unit, dataset=None):
     """Select the source rows for one unit, over the union of its experiments' date ranges.
 
     One scan serving every experiment analysed at this unit. It starts `covariate_days` before the
@@ -890,7 +962,11 @@ def source_cte(source_definition, run, unit):
     `source_definition.from_expression` is used verbatim rather than backtick-quoted, because
     metric-hub's own data source can be a parenthesised subquery rather than a bare table name: the
     active-users source's `is_desktop` restriction is baked into its `from_expression` by metric-hub
-    itself, so Highwind applies no restriction of its own here.
+    itself, so Highwind applies no restriction of its own here. `dataset` renders a source
+    templated on the experiment's own channel (`AggregationSource.from_expr_for`, scoped by
+    `build_queries`'s `is_channel_templated`) for that one dataset instead; `None` reads
+    `from_expression` unchanged, which is what keeps a non-templated source's generated SQL
+    exactly what it was before channel datasets existed.
 
     Column selection is explicit, so the scan is the columns this source's metrics name plus the
     submission date column every source declares, deduplicated against each other.
@@ -899,11 +975,16 @@ def source_cte(source_definition, run, unit):
     extra_columns = sorted(set(source_definition.columns) - {submission_date_column})
     separator = ",\n  "
     extra = f"{separator}{separator.join(extra_columns)}" if extra_columns else ""
+    from_expression = (
+        source_definition.from_expr_for(dataset)
+        if dataset is not None
+        else source_definition.from_expression
+    )
     return textwrap.dedent(f"""
         SELECT
           {unit.source_column(source_definition)} AS unit_id,
           {submission_date_column} AS submission_date{extra}
-        FROM {source_definition.from_expression}
+        FROM {from_expression}
         WHERE {submission_date_column}
           BETWEEN DATE '{run.first_source_date()}'
               AND DATE '{run.as_of}'{source_sample(run, unit, source_definition)}
