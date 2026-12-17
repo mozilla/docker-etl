@@ -106,6 +106,7 @@ class MockBigQueryService(autowebcompat.BigQueryService):
         self.sitepatch_bugs: list[autowebcompat.NewBugInfo] = []
         self.sitepatch_backlog_bugs: list[autowebcompat.NewBugInfo] = []
         self.revisit_bugs: list[autowebcompat.NewBugInfo] = []
+        self.retry_bugs: list[autowebcompat.NewBugInfo] = []
 
     def get_source_times(
         self,
@@ -155,6 +156,9 @@ class MockBigQueryService(autowebcompat.BigQueryService):
 
     def get_revisit_bugs(self) -> Mapping[int, autowebcompat.NewBugInfo]:
         return {bug.number: bug for bug in self.revisit_bugs}
+
+    def get_repro_retry_bugs(self) -> Mapping[int, autowebcompat.NewBugInfo]:
+        return {bug.number: bug for bug in self.retry_bugs}
 
     def get_bugs_with_whiteboard_token(
         self, whiteboard_token: str, include_extra_data: bool = True
@@ -684,6 +688,28 @@ def test_revisit_schedule(load_bug_api_data) -> None:
         "repro-revisit",
         "1903487",
     )
+
+
+def test_retry_schedule(load_bug_api_data) -> None:
+    bug_data = load_bug_api_data("bug-1903487-repro-request.json")
+    assert bug_data.site_report is not None
+
+    hackbot_client = MockHackbot()
+    bq_service = MockBigQueryService()
+    bq_service.retry_bugs.append(bug_data.site_report)
+    task = autowebcompat.RetryFailedReproTask(hackbot_client, bq_service, {})
+
+    scheduled = task.create_new()
+    assert list(scheduled.keys()) == ["bugzilla:retry"]
+    [run] = scheduled["bugzilla:retry"]
+    assert (run.agent, run.task_name, run.run_key) == (
+        "autowebcompat-repro",
+        "repro-retry",
+        "1903487",
+    )
+    [request] = hackbot_client.created
+    assert isinstance(request, autowebcompat.AutowebcompatReproRequest)
+    assert request.runner == "android"
 
 
 @pytest.mark.parametrize(

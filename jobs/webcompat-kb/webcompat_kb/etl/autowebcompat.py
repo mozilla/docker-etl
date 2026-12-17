@@ -575,12 +575,78 @@ class BigQueryService:
                 bigquery.ScalarQueryParameter("repro_agent", "STRING", ReproTask.agent),
             ],
         )
-        bugs = self.add_bugzilla_data(
-            {
-                row.number: NewBugInfo.model_validate(dict(row.items()))
-                for row in bug_rows
-            }
+        return self.filter_repro_ready(
+            self.add_bugzilla_data(
+                {
+                    row.number: NewBugInfo.model_validate(dict(row.items()))
+                    for row in bug_rows
+                }
+            )
         )
+
+    def get_repro_retry_bugs(self) -> Mapping[int, NewBugInfo]:
+        bugs_query = f"""
+    WITH {self.available_slots()},
+    bug_runs AS (
+      SELECT
+        CAST(JSON_VALUE(scheduled.extra_data, "$.bug_id") AS INT64) AS number,
+        scheduled.agent,
+        scheduled.task_name,
+        scheduled.requested_at,
+        completed.run_id IS NOT NULL AS is_complete,
+        JSON_VALUE(completed.summary.findings, "$.result.failure_reason") AS failure_reason
+      FROM `{self.scheduled_table}` AS scheduled
+      LEFT JOIN `{self.completed_table}` AS completed USING(run_id)
+      WHERE JSON_VALUE(scheduled.extra_data, "$.bug_id") IS NOT NULL
+    ),
+    latest_repro AS (
+      SELECT number, task_name, failure_reason
+      FROM bug_runs
+      WHERE agent = @repro_agent
+      QUALIFY ROW_NUMBER() OVER (PARTITION BY number ORDER BY requested_at DESC) = 1
+    ),
+    in_flight_bugs AS (
+      SELECT DISTINCT number FROM bug_runs WHERE NOT is_complete
+    )
+    SELECT
+      number, title, url, keywords, whiteboard, user_story_raw AS user_story, creation_time,
+      CAST(IFNULL(last_change_time, creation_time) AS DATETIME) AS source_time
+    FROM `{self.project["webcompat_knowledge_base"]["scored_site_reports"]}`
+    JOIN latest_repro USING(number)
+    LEFT JOIN in_flight_bugs USING(number)
+    WHERE
+      resolution = "" AND
+      "mozilla-employee-confidential" NOT IN UNNEST(access_groups) AND
+      "webcompat:sitepatch-applied" NOT IN UNNEST(keywords) AND
+      "webcompat:needs-sitepatch" NOT IN UNNEST(keywords) AND
+      latest_repro.failure_reason = "unsupported_android" AND
+      latest_repro.task_name != @retry_task AND
+      in_flight_bugs.number IS NULL
+    QUALIFY
+      ROW_NUMBER() OVER (ORDER BY score DESC, number ASC) <=
+        (SELECT slots FROM available_slots)
+    """
+        bug_rows = self.bq_client.query(
+            bugs_query,
+            parameters=[
+                bigquery.ScalarQueryParameter("repro_agent", "STRING", ReproTask.agent),
+                bigquery.ScalarQueryParameter(
+                    "retry_task", "STRING", RetryFailedReproTask.task_name
+                ),
+            ],
+        )
+        return self.filter_repro_ready(
+            self.add_bugzilla_data(
+                {
+                    row.number: NewBugInfo.model_validate(dict(row.items()))
+                    for row in bug_rows
+                }
+            )
+        )
+
+    def filter_repro_ready(
+        self, bugs: Mapping[int, NewBugInfo]
+    ) -> Mapping[int, NewBugInfo]:
 
         def ready(bug: BugLiveState) -> bool:
             if {"webcompat:needs-sitepatch", "webcompat:sitepatch-applied"} & set(
@@ -1651,6 +1717,38 @@ class RevisitReproTask(ReproTask):
                 )
 
 
+class RetryFailedReproTask(ReproTask):
+    agent: str = "autowebcompat-repro"
+    task_name: str = "repro-retry"
+
+    def requests_diagnosis(self, keywords: list[str]) -> bool:
+        return "webcompat:needs-diagnosis" in keywords
+
+    def create_new(self) -> Mapping[str, Sequence[ScheduledRun]]:
+        retry_bugs = self.bq_service.get_repro_retry_bugs()
+        if not retry_bugs:
+            logging.info("Not scheduling any bugs for repro retry")
+            return {}
+
+        logging.info(
+            f"Found {len(retry_bugs)} bugs to retry reproduction: "
+            f"{', '.join(str(number) for number in retry_bugs)}"
+        )
+
+        requests = [
+            ScheduleRequest(
+                source_key=self.key("bugzilla", "retry"),
+                run_key=self.key(str(bug_number)),
+                source_time=bug_info.creation_time,
+                request_data=bug_info,
+                extra_data=BugExtraData(bug_id=bug_number),
+            )
+            for bug_number, bug_info in retry_bugs.items()
+        ]
+
+        return self.schedule(requests)
+
+
 class DiagnosisTask(HackbotTask):
     """Diagnose a bug's root cause, on request via a whiteboard token.
 
@@ -2087,5 +2185,6 @@ class AutowebcompatJob(EtlJob):
                 DiagnosisTask,
                 InterventionTask,
                 RevisitReproTask,
+                RetryFailedReproTask,
             ],
         )
