@@ -53,6 +53,7 @@ DISCOVERY_SQL = f"""
 SELECT
   normandy_slug AS slug,
   app_name,
+  app_id,
   randomization_unit,
   start_date,
   end_date,
@@ -132,6 +133,20 @@ class SegmentDisplay:
     description: str | None
 
 
+def channel_dataset(app_id):
+    """The BigQuery dataset holding one mobile `app_id`'s own channel, e.g.
+    `org.mozilla.firefox_beta` -> `org_mozilla_firefox_beta`, or `None` if `app_id` is not one of
+    the ids `units.CHANNEL_DATASETS` has a channel dataset for.
+
+    Looked up against an explicit, literal mapping rather than derived from `app_id` by a general
+    transform: a transform would produce some dataset name for any app id, known or not, and give
+    no sign that an id outside this job's small known set had been guessed at rather than
+    resolved. This is also how metric-hub names the channel dataset a templated mobile source's
+    `{dataset}` placeholder renders against (`sql_generation.build_queries`).
+    """
+    return units.CHANNEL_DATASETS.get(app_id)
+
+
 @dataclass(frozen=True)
 class Experiment:
     """One recipe to analyse, with everything the SQL needs and nothing it does not."""
@@ -151,6 +166,13 @@ class Experiment:
     # it selected, so it is never read off the mirror. Resolving a name against metric-hub's
     # `nimbus/` segment definitions is `segments.py`'s job, not discovery's.
     segments: dict[str, SegmentDisplay] = field(default_factory=dict)
+    # This experiment's own channel dataset, looked up from the mirror's own `app_id`
+    # (`channel_dataset`). Read by `sql_generation.build_queries` to split a templated mobile
+    # source into one query per dataset; a desktop recipe's sources are never templated and
+    # ignore it, so a desktop `Experiment` always carries `None` here. `None` too on an
+    # `Experiment` built without one, which is every test that is not itself about channel
+    # datasets.
+    dataset: str | None = None
 
     @property
     def branches(self):
@@ -224,7 +246,12 @@ def discover(client, as_of, app=DEFAULT_APP_NAME, limit=None, only_slugs=None):
     result for that experiment.
 
     A recipe whose (app, randomization unit) pair has no analysis unit is skipped for the same
-    reason. Both refusals are reported, so the run's count still accounts for every recipe read.
+    reason. A recipe whose mirror row carries no `app_id` is skipped too: its channel dataset
+    would be unknown, and defaulting it to release would silently analyse a beta or nightly
+    recipe against the wrong data. A mobile recipe whose `app_id` has no row in
+    `units.CHANNEL_DATASETS` is skipped for the same reason; desktop never makes this check, since
+    no desktop source needs a channel dataset at all. All four refusals are reported, so the run's
+    count still accounts for every recipe read.
     """
     job_config = bigquery.QueryJobConfig(
         query_parameters=[
@@ -258,6 +285,18 @@ def discover(client, as_of, app=DEFAULT_APP_NAME, limit=None, only_slugs=None):
                 )
             )
             continue
+        if row.app_id is None:
+            skipped.append((row.slug, "no app_id, so its channel dataset is unknown", None))
+            continue
+        if row.app_name == DEFAULT_APP_NAME:
+            dataset = None
+        else:
+            dataset = channel_dataset(row.app_id)
+            if dataset is None:
+                skipped.append(
+                    (row.slug, f"app_id {row.app_id!r} has no known channel dataset", None)
+                )
+                continue
         experiment = Experiment(
             slug=row.slug,
             start_date=row.start_date,
@@ -267,6 +306,7 @@ def discover(client, as_of, app=DEFAULT_APP_NAME, limit=None, only_slugs=None):
             unit=unit,
             metrics=metric_display(row.metric_configs),
             segments=segment_display(row.segment_configs),
+            dataset=dataset,
         )
         if experiment.too_old(as_of):
             skipped.append(
