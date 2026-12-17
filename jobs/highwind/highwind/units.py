@@ -7,8 +7,9 @@ the data supports. So the unit is a property of the recipe, and the recipe decla
 
 What the declared name MEANS is a property of the application: the same name need not resolve to the
 same column across apps, and the tables it has to be read from differ per app too. So resolution is
-keyed on the (app, randomization unit) pair, and only Firefox Desktop is populated, matching the
-rest of the job's scope. Adding an app is a row here rather than a change to the SQL generation.
+keyed on the (app, randomization unit) pair. Adding an app is a row here (plus, if it reads
+enrollment from a table of its own, a row in `ENROLLMENT_TABLES` below) rather than a change to the
+SQL generation.
 
 A pair with no row is refused. A default would pick a grain, produce intervals from it, and give no
 sign the grain was wrong, which is the failure this module exists to prevent.
@@ -81,9 +82,46 @@ ANALYSIS_UNITS = {
         enrollment_column="legacy_telemetry_client_id",
         clustered_sample_id=True,
     ),
+    # Mobile has no profile groups, so every recipe randomizes on `nimbus_id` and is analysed at
+    # the Glean client id. Unlike desktop's legacy client unit, the enrollment side and the
+    # metric-hub sources agree on the same id under the same name: `events_stream`'s own `client_id`
+    # column is that Glean id, and every mobile guardrail source's `client_id_column` reads it too.
+    ("fenix", "nimbus_id"): AnalysisUnit(
+        kind=CLIENT_ID,
+        enrollment_column=CLIENT_ID,
+        clustered_sample_id=True,
+    ),
+    ("firefox_ios", "nimbus_id"): AnalysisUnit(
+        kind=CLIENT_ID,
+        enrollment_column=CLIENT_ID,
+        clustered_sample_id=True,
+    ),
 }
 
 
 def resolve(app_name, randomization_unit):
     """The analysis unit for one recipe, or None when the pair is not one this job knows."""
     return ANALYSIS_UNITS.get((app_name, randomization_unit))
+
+
+# The `events_stream` table one app's enrollment events are read from. Keyed on the app alone,
+# unlike `ANALYSIS_UNITS`: the randomization unit changes which of the enrollment event's ids
+# resolves a recipe, not which ping carries the event.
+ENROLLMENT_TABLES = {
+    "firefox_desktop": "mozdata.firefox_desktop.events_stream",
+    "fenix": "mozdata.fenix.events_stream",
+    "firefox_ios": "mozdata.firefox_ios.events_stream",
+}
+
+
+def enrollment_table(app_name):
+    """The `events_stream` table one app's enrollment events are read from.
+
+    `app_name` is always one `ANALYSIS_UNITS` also has a unit for: `sql_generation.Run` only ever
+    carries experiments whose unit already resolved through `resolve()`, so a lookup miss here is a
+    gap between the two tables rather than a recipe this job declined to analyse.
+    """
+    try:
+        return ENROLLMENT_TABLES[app_name]
+    except KeyError:
+        raise ValueError(f"no enrollment table known for app {app_name!r}") from None

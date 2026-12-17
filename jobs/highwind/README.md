@@ -147,8 +147,9 @@ carries no interval, so an inferred schema would vary with the day's mix of stat
 
 ## Proof-of-concept scope
 
-- One app per run, `firefox_desktop` by default; only `firefox_desktop` has an analysis unit
-  resolved today, so another app's recipes are discovered but skipped.
+- One app per run, `firefox_desktop` by default; `firefox_desktop`, `fenix` and `firefox_ios` have
+  an analysis unit resolved today (see `units.py`), so any other app's recipes are discovered but
+  skipped.
 - Each experiment's own metric set, read off the Experimenter mirror and resolved against
   metric-hub's `nimbus/` definitions; a name with no `nimbus/` definition, or whose windows Highwind
   cannot express, is reported rather than computed.

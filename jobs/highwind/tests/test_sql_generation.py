@@ -15,6 +15,8 @@ COVARIATE_DAYS = 28
 
 CLIENT_UNIT = units.resolve("firefox_desktop", "normandy_id")
 GROUP_UNIT = units.resolve("firefox_desktop", "group_id")
+FENIX_UNIT = units.resolve("fenix", "nimbus_id")
+FIREFOX_IOS_UNIT = units.resolve("firefox_ios", "nimbus_id")
 
 CLIENTS_DAILY_SOURCE = AggregationSource(
     data_source="clients_daily",
@@ -127,6 +129,7 @@ def run_of(
     units_by_slug=None,
     metric_names_by_slug=None,
     segments_by_slug=None,
+    app=discovery.DEFAULT_APP_NAME,
 ):
     units_by_slug = units_by_slug or {}
     metric_names_by_slug = metric_names_by_slug or {}
@@ -146,6 +149,7 @@ def run_of(
         COVARIATE_DAYS,
         sample_percent,
         segments_by_slug=segments_by_slug,
+        app=app,
     )
 
 
@@ -446,6 +450,48 @@ def test_a_single_unit_run_resolves_the_id_without_a_branch_to_take():
     assert "event.legacy_telemetry_client_id AS unit_id" in cohort
     assert "CASE" not in cohort
     assert "profile_group_id" not in cohort
+
+
+def test_the_cohort_reads_enrollment_from_the_runs_own_app():
+    desktop = sql_generation.cohort_query(run_of({"a-slug": cumulative_windows(2)}))
+    fenix = sql_generation.cohort_query(
+        run_of(
+            {"a-slug": cumulative_windows(2)},
+            units_by_slug={"a-slug": FENIX_UNIT},
+            app="fenix",
+        )
+    )
+    firefox_ios = sql_generation.cohort_query(
+        run_of(
+            {"a-slug": cumulative_windows(2)},
+            units_by_slug={"a-slug": FIREFOX_IOS_UNIT},
+            app="firefox_ios",
+        )
+    )
+
+    assert "mozdata.firefox_desktop.events_stream" in desktop
+    assert "mozdata.fenix.events_stream" in fenix
+    assert "mozdata.firefox_ios.events_stream" in firefox_ios
+
+
+def test_a_mobile_run_resolves_the_id_through_the_bare_client_id_column():
+    run = run_of(
+        {"a-slug": cumulative_windows(2)}, units_by_slug={"a-slug": FENIX_UNIT}, app="fenix"
+    )
+    cohort = sql_generation.cohort_query(run)
+
+    assert "event.client_id AS unit_id" in cohort
+    assert "CASE" not in cohort
+
+
+def test_by_unit_and_selecting_carry_the_runs_app_to_each_sub_run():
+    run = run_of(
+        {"a-slug": cumulative_windows(2)}, units_by_slug={"a-slug": FENIX_UNIT}, app="fenix"
+    )
+
+    (sub_run,) = run.by_unit().values()
+    assert sub_run.app == "fenix"
+    assert run.selecting({"any-metric"}).app == "fenix"
 
 
 def test_the_dedup_and_the_branch_cap_both_key_on_the_resolved_unit():
