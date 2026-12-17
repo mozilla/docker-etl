@@ -1,5 +1,5 @@
-# require @mozilla/dataplatform-wg review for everything
-* @mozilla/dataplatform-wg
+# require @mozilla/dataplatform-developers-wg review for everything
+* @mozilla/dataplatform-developers-wg
 
 jobs/broken-site-report-ml @mozilla/webcompat
 jobs/webcompat-kb @mozilla/webcompat
