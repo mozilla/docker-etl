@@ -179,9 +179,9 @@ def run_daily_job(
         elif write_tables:
             # After the loop, not inside it. Every experiment's rows share one daily partition, so a
             # per-experiment write could only append, and appending makes a retried run double its
-            # own output. Writing the run together lets the load replace the partition instead.
+            # own output. Writing the run together lets the replace below be scoped to this run.
             written = output_writing.write_tables(
-                client, as_of, results_by_slug, cells_by_slug, outputs
+                client, as_of, app, results_by_slug, cells_by_slug, outputs
             )
             logger.info(
                 f"wrote {written[0]:,} statistics rows and {written[1]:,} "

@@ -6,7 +6,7 @@ import logging
 import pathlib
 
 import pytest
-from google.cloud import bigquery
+from google.api_core.exceptions import Conflict, PreconditionFailed
 from mozilla_nimbus_schemas.highwind import HighwindAnalysis, HighwindWinsorizeMode
 
 from gbstats.frequentist.tests import sequential_interval_halfwidth
@@ -73,20 +73,57 @@ class FakeLoadJob:
         return None
 
 
-class RecordingClient:
-    """Records what would have been created and loaded, in place of a BigQuery client."""
+class FakeTable:
+    def __init__(self, name, schema):
+        self.name = name
+        self.schema = list(schema)
+        self.expires = None
 
-    def __init__(self):
+
+class RecordingClient:
+    """Records what would have been created, loaded, queried and dropped, in place of a BigQuery
+    client. `self.tables` stands in for the live tables BigQuery would otherwise hold: seeded by
+    `existing_schemas` for the schema-widening tests, and kept up to date by every call below the
+    same way the real service would be."""
+
+    def __init__(self, existing_schemas=None):
+        self.tables = {name: list(schema) for name, schema in (existing_schemas or {}).items()}
         self.created = []
         self.loads = []
+        self.queries = []
+        self.updated = []
+        self.deleted = []
 
     def create_table(self, table, exists_ok=False):
         self.created.append((table, exists_ok))
+        name = f"{table.project}.{table.dataset_id}.{table.table_id}"
+        self.tables.setdefault(name, list(table.schema))
+        return table
+
+    def get_table(self, name):
+        return FakeTable(name, self.tables.get(name, []))
+
+    def update_table(self, table, fields):
+        self.updated.append((table, list(fields)))
+        self.tables[table.name] = list(table.schema)
         return table
 
     def load_table_from_json(self, rows, target, job_config=None):
         self.loads.append((target, rows, job_config))
+        self.tables.setdefault(target, list(job_config.schema))
         return FakeLoadJob()
+
+    def query(self, sql, job_config=None):
+        self.queries.append((sql, job_config))
+        return FakeLoadJob()
+
+    def delete_table(self, table, not_found_ok=True):
+        self.deleted.append(table)
+        self.tables.pop(table, None)
+
+
+def query_parameter(job_config, name):
+    return next(param for param in job_config.query_parameters if param.name == name)
 
 
 class FakeBlob:
@@ -126,10 +163,11 @@ def log_rows_of(emit, as_of=AS_OF):
     return run_log_of(emit, as_of)[1]
 
 
-def write_one_run(client, outputs=None):
+def write_one_run(client, outputs=None, app=discovery.DEFAULT_APP_NAME):
     return output_writing.write_tables(
         client,
         AS_OF,
+        app,
         {"an-experiment": [CONFIDENT_CELL, ERROR_CELL]},
         {"an-experiment": {("active_hours", "cumu:1", "all_enrolled", "control"): AGGREGATES}},
         outputs or output_writing.Outputs(),
@@ -175,16 +213,22 @@ def test_an_object_is_named_with_underscores_wherever_its_slug_has_hyphens():
     assert output_writing.blob_name("already_underscored") == "already_underscored.json"
 
 
+def partitioned_creates(client):
+    """The `created` calls for the two output tables, not the staging tables `load_staging_table`
+    also creates (which carry no partitioning of their own)."""
+    return [(table, exists_ok) for table, exists_ok in client.created if table.time_partitioning]
+
+
 def test_each_table_is_created_partitioned_on_the_run_date_before_anything_is_loaded():
     client = RecordingClient()
 
     write_one_run(client)
 
-    assert [table.time_partitioning.field for table, _ in client.created] == [
+    assert [table.time_partitioning.field for table, _ in partitioned_creates(client)] == [
         output_writing.PARTITION_FIELD,
         output_writing.PARTITION_FIELD,
     ]
-    assert all(exists_ok for _, exists_ok in client.created)
+    assert all(exists_ok for _, exists_ok in partitioned_creates(client))
 
 
 def test_each_table_is_clustered_so_one_experiment_can_be_read_without_the_partition():
@@ -192,41 +236,144 @@ def test_each_table_is_clustered_so_one_experiment_can_be_read_without_the_parti
 
     write_one_run(client)
 
-    assert [table.clustering_fields for table, _ in client.created] == [
+    assert [table.clustering_fields for table, _ in partitioned_creates(client)] == [
         output_writing.CLUSTERING_FIELDS,
         output_writing.CLUSTERING_FIELDS,
     ]
 
 
-def test_a_run_writes_one_partition_of_each_table():
+def test_a_run_loads_its_rows_into_a_fresh_staging_table_per_table_written():
     client = RecordingClient()
 
     written = write_one_run(client)
 
     assert written == (2, 1)
-    assert [target for target, _, _ in client.loads] == [
-        f"{output_writing.RESULTS_TABLE}$20260801",
-        f"{output_writing.SUFFICIENT_STATS_TABLE}$20260801",
-    ]
-    assert all(
-        config.write_disposition == "WRITE_TRUNCATE" for _, _, config in client.loads
-    )
+    assert len(client.loads) == 2
+    assert all(config.write_disposition == "WRITE_TRUNCATE" for _, _, config in client.loads)
+    results_target, stats_target = (target for target, _, _ in client.loads)
+    assert results_target.startswith(f"{output_writing.RESULTS_TABLE.rsplit('.', 1)[0]}.")
+    assert stats_target.startswith(f"{output_writing.SUFFICIENT_STATS_TABLE.rsplit('.', 1)[0]}.")
+    assert results_target != stats_target
 
 
-def test_a_partition_replace_allows_adding_a_field_to_a_table_that_already_exists():
-    # ensure_table's create_table(..., exists_ok=True) is a no-op against a live table, so a
-    # column added to SUFFICIENT_STATS_SCHEMA (or RESULTS_SCHEMA) only reaches a production table
-    # that was created before it if the load itself is allowed to widen the schema. Without
-    # ALLOW_FIELD_ADDITION, BigQuery refuses a load whose declared schema has a column the
-    # existing partition table does not.
+def test_a_staging_table_gets_a_short_expiry_before_any_row_is_loaded():
     client = RecordingClient()
 
     write_one_run(client)
 
-    assert all(
-        config.schema_update_options == [bigquery.SchemaUpdateOption.ALLOW_FIELD_ADDITION]
-        for _, _, config in client.loads
+    staging_creates = [table for table, _ in client.created if not table.time_partitioning]
+    assert len(staging_creates) == 2
+    for table in staging_creates:
+        assert table.expires > datetime.datetime.now(datetime.timezone.utc)
+    staged_targets = [target for target, _, _ in client.loads]
+    assert [table.table_id for table in staging_creates] == [
+        target.rsplit(".", 1)[1] for target in staged_targets
+    ]
+
+
+def test_two_runs_of_one_date_write_to_staging_tables_of_their_own():
+    first = output_writing.staging_table_name(output_writing.RESULTS_TABLE, AS_OF)
+    second = output_writing.staging_table_name(output_writing.RESULTS_TABLE, AS_OF)
+
+    assert first != second
+    dataset = output_writing.RESULTS_TABLE.rsplit(".", 1)[0]
+    assert first.startswith(f"{dataset}.highwind_staging_2026_08_01_")
+
+
+def test_each_tables_replace_is_one_standalone_merge_with_an_insert_and_a_delete():
+    client = RecordingClient()
+
+    write_one_run(client)
+
+    assert len(client.queries) == 2
+    for sql, _ in client.queries:
+        assert sql.startswith("MERGE ")
+        assert "BEGIN TRANSACTION" not in sql
+        assert "COMMIT TRANSACTION" not in sql
+        assert sql.count("ON FALSE") == 1
+        assert sql.count("WHEN NOT MATCHED THEN INSERT") == 1
+        assert sql.count("WHEN NOT MATCHED BY SOURCE") == 1
+        assert sql.rstrip().endswith("THEN DELETE")
+
+
+def test_the_merge_quotes_every_column_so_reserved_words_like_window_are_valid():
+    client = RecordingClient()
+
+    write_one_run(client)
+
+    stats_sql = next(
+        sql for sql, _ in client.queries if output_writing.SUFFICIENT_STATS_TABLE in sql
     )
+    assert "`window`" in stats_sql
+    assert "S.`window`" in stats_sql
+    assert ", window," not in stats_sql
+
+
+def test_the_delete_is_scoped_to_this_runs_own_date_and_pruned_to_its_partition():
+    client = RecordingClient()
+
+    write_one_run(client)
+
+    for sql, config in client.queries:
+        assert "WHEN NOT MATCHED BY SOURCE AND T.as_of_date = @as_of_date AND" in sql
+        assert query_parameter(config, "as_of_date").value == AS_OF
+
+
+def test_a_desktop_runs_delete_also_matches_rows_left_untagged_before_app_existed():
+    client = RecordingClient()
+
+    write_one_run(client, app="firefox_desktop")
+
+    sql, config = client.queries[0]
+    assert "(T.app = @app OR T.app IS NULL)" in sql
+    assert query_parameter(config, "app").value == "firefox_desktop"
+
+
+def test_another_apps_delete_does_not_match_untagged_rows():
+    client = RecordingClient()
+
+    write_one_run(client, app="fenix")
+
+    sql, config = client.queries[0]
+    assert "T.app = @app" in sql
+    assert "OR T.app IS NULL" not in sql
+    assert query_parameter(config, "app").value == "fenix"
+
+
+def test_two_apps_on_the_same_date_each_issue_their_own_apps_delete():
+    desktop_client, fenix_client = RecordingClient(), RecordingClient()
+
+    write_one_run(desktop_client, app="firefox_desktop")
+    write_one_run(fenix_client, app="fenix")
+
+    desktop_sql, _ = desktop_client.queries[0]
+    fenix_sql, _ = fenix_client.queries[0]
+    assert "OR T.app IS NULL" in desktop_sql
+    assert "OR T.app IS NULL" not in fenix_sql
+
+
+def test_the_staging_table_is_dropped_after_each_tables_merge():
+    client = RecordingClient()
+
+    write_one_run(client)
+
+    loaded_targets = [target for target, _, _ in client.loads]
+    assert client.deleted == loaded_targets
+
+
+class FailingMergeClient(RecordingClient):
+    def query(self, sql, job_config=None):
+        self.queries.append((sql, job_config))
+        raise RuntimeError("the merge failed")
+
+
+def test_the_staging_table_is_still_dropped_when_the_merge_fails():
+    client = FailingMergeClient()
+
+    with pytest.raises(RuntimeError):
+        write_one_run(client)
+
+    assert client.deleted == [client.loads[0][0]]
 
 
 def test_the_schema_is_declared_rather_than_inferred_from_the_rows():
@@ -249,10 +396,10 @@ def test_the_schema_is_declared_rather_than_inferred_from_the_rows():
     assert not any("point" in row for row in results_rows if row["state"] == "error")
 
 
-def test_every_row_carries_the_run_date_the_slug_and_the_pipeline_version():
+def test_every_row_carries_the_run_date_the_slug_the_pipeline_version_and_the_app():
     client = RecordingClient()
 
-    write_one_run(client)
+    write_one_run(client, app="fenix")
     results_rows = client.loads[0][1]
     stats_rows = client.loads[1][1]
 
@@ -264,6 +411,97 @@ def test_every_row_carries_the_run_date_the_slug_and_the_pipeline_version():
     assert all(
         row["pipeline_version"] == output_writing.PIPELINE_VERSION for row in results_rows
     )
+    assert all(row["app"] == "fenix" for row in results_rows + stats_rows)
+
+
+def test_ensure_table_widens_a_live_table_missing_a_field():
+    narrow_schema = [field for field in output_writing.RESULTS_SCHEMA if field.name != "app"]
+    client = RecordingClient(existing_schemas={output_writing.RESULTS_TABLE: narrow_schema})
+
+    output_writing.ensure_table(client, output_writing.RESULTS_TABLE, output_writing.RESULTS_SCHEMA)
+
+    [(table, fields)] = client.updated
+    assert fields == ["schema"]
+    assert {field.name for field in table.schema} == {
+        field.name for field in output_writing.RESULTS_SCHEMA
+    }
+
+
+def test_ensure_table_is_a_no_op_when_the_live_table_already_has_every_field():
+    client = RecordingClient(
+        existing_schemas={output_writing.RESULTS_TABLE: output_writing.RESULTS_SCHEMA}
+    )
+
+    output_writing.ensure_table(client, output_writing.RESULTS_TABLE, output_writing.RESULTS_SCHEMA)
+
+    assert client.updated == []
+
+
+class RaceClient(RecordingClient):
+    """Raises `exception` from the first `update_table` call, as a concurrent widen would, and
+    optionally reflects that concurrent call's own success in `self.tables` the way the live
+    service would."""
+
+    def __init__(self, exception, resolved_by_the_race=False, existing_schemas=None):
+        super().__init__(existing_schemas=existing_schemas)
+        self.exception = exception
+        self.resolved_by_the_race = resolved_by_the_race
+        self.update_table_calls = 0
+
+    def update_table(self, table, fields):
+        self.update_table_calls += 1
+        if self.update_table_calls == 1:
+            if self.resolved_by_the_race:
+                self.tables[table.name] = list(table.schema)
+            raise self.exception
+        return super().update_table(table, fields)
+
+
+def test_widen_table_schema_tolerates_a_precondition_failure_once_a_concurrent_widen_won():
+    narrow_schema = [field for field in output_writing.RESULTS_SCHEMA if field.name != "app"]
+    client = RaceClient(
+        PreconditionFailed("stale etag"),
+        resolved_by_the_race=True,
+        existing_schemas={output_writing.RESULTS_TABLE: narrow_schema},
+    )
+
+    output_writing.widen_table_schema(
+        client, output_writing.RESULTS_TABLE, output_writing.RESULTS_SCHEMA
+    )
+
+    assert client.update_table_calls == 1
+    assert {field.name for field in client.tables[output_writing.RESULTS_TABLE]} == {
+        field.name for field in output_writing.RESULTS_SCHEMA
+    }
+
+
+def test_widen_table_schema_tolerates_a_conflict_the_same_way():
+    narrow_schema = [field for field in output_writing.RESULTS_SCHEMA if field.name != "app"]
+    client = RaceClient(
+        Conflict("concurrent update"),
+        resolved_by_the_race=True,
+        existing_schemas={output_writing.RESULTS_TABLE: narrow_schema},
+    )
+
+    output_writing.widen_table_schema(
+        client, output_writing.RESULTS_TABLE, output_writing.RESULTS_SCHEMA
+    )
+
+    assert client.update_table_calls == 1
+
+
+def test_widen_table_schema_reraises_when_the_field_is_still_missing_after_the_conflict():
+    narrow_schema = [field for field in output_writing.RESULTS_SCHEMA if field.name != "app"]
+    client = RaceClient(
+        Conflict("some other writer"),
+        resolved_by_the_race=False,
+        existing_schemas={output_writing.RESULTS_TABLE: narrow_schema},
+    )
+
+    with pytest.raises(Conflict):
+        output_writing.widen_table_schema(
+            client, output_writing.RESULTS_TABLE, output_writing.RESULTS_SCHEMA
+        )
 
 
 def test_the_aggregates_are_keyed_out_to_columns_the_statistics_can_be_joined_on():
@@ -301,6 +539,7 @@ def test_a_clipped_cells_winsorize_columns_flow_through_to_the_written_row():
     output_writing.write_tables(
         client,
         AS_OF,
+        discovery.DEFAULT_APP_NAME,
         {"an-experiment": [CONFIDENT_CELL]},
         {
             "an-experiment": {
@@ -318,15 +557,17 @@ def test_a_clipped_cells_winsorize_columns_flow_through_to_the_written_row():
     assert {key: stats_row[key] for key in AGGREGATES} == AGGREGATES
 
 
-def test_a_run_with_no_rows_leaves_the_partition_alone():
+def test_a_run_with_no_rows_leaves_the_table_untouched():
     client = RecordingClient()
 
     written = output_writing.write_tables(
-        client, AS_OF, {}, {}, output_writing.Outputs()
+        client, AS_OF, discovery.DEFAULT_APP_NAME, {}, {}, output_writing.Outputs()
     )
 
     assert written == (0, 0)
     assert client.loads == []
+    assert client.queries == []
+    assert client.deleted == []
 
 
 def test_a_logged_record_becomes_a_row_of_exactly_the_columns_declared():
@@ -1580,7 +1821,8 @@ def test_the_absolute_interval_stays_out_of_the_statistics_table():
     cell = dict(CONFIDENT_CELL, absolute=dict(point=0.2, lower=0.08, upper=0.32))
 
     output_writing.write_tables(
-        client, AS_OF, {"an-experiment": [cell]}, {}, output_writing.Outputs()
+        client, AS_OF, discovery.DEFAULT_APP_NAME, {"an-experiment": [cell]}, {},
+        output_writing.Outputs(),
     )
 
     [row] = client.loads[0][1]
