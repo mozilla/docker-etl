@@ -370,8 +370,8 @@ mode = "REPEATED"
 type = "STRING"
 mode = "REQUIRED"
 
-[interventions.fields.ua_string.fields.version]
-type = "STRING"
+[interventions.fields.ua_string.fields.params]
+type = "JSON"
 mode = "NULLABLE"
 
 [css]

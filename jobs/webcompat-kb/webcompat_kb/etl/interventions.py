@@ -150,9 +150,9 @@ class RunScriptBeforeRequest(BaseModel):
     urls: list[str]
 
 
-class UAString(BaseModel):
+class UAString(BaseModel, extra="allow"):
     change: str
-    version: Optional[str]
+    __pydantic_extra__: dict[str, str | bool]
 
 
 class InterventionData(BaseModel):
@@ -198,7 +198,7 @@ class CSSStruct:
 @dataclass
 class UAStringStruct:
     change: str
-    version: Optional[str]
+    params: Optional[dict[str, str | bool]]
 
     @classmethod
     def from_model(cls, src: Optional[list[str | UAString]]) -> Optional[list[Self]]:
@@ -209,7 +209,7 @@ class UAStringStruct:
             if isinstance(item, str):
                 rv.append(cls(item, None))
             else:
-                rv.append(cls(item.change, item.version))
+                rv.append(cls(item.change, item.__pydantic_extra__ or None))
         return rv
 
 
