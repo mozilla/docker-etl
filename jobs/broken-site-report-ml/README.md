@@ -4,8 +4,7 @@ This job does the following:
 
 1. Translates incoming broken sites reports to English with ML.TRANSLATE.
 2. Classifies the reports as valid/invalid with Gemini (BigQuery `AI.GENERATE`).
-3. Classifies translated reports as valid/invalid using [bugbug](https://github.com/mozilla/bugbug).
-4. Stores translation and classification results in BQ.
+3. Stores translation and classification results in BQ.
 
 ## Gemini classification
 
