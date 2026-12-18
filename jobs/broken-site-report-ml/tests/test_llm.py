@@ -87,7 +87,6 @@ class TestSplitLlmResults(TestCase):
 
 @patch("broken_site_report_ml.main.append_rows")
 @patch("broken_site_report_ml.main.get_llm_classifications")
-@patch("broken_site_report_ml.main.ensure_llm_tables", Mock())
 class TestClassifyWithLlm(TestCase):
     def written(self, mock_append_rows):
         """Rows passed to append_rows, by table."""
@@ -209,15 +208,9 @@ class TestClassifyWithLlm(TestCase):
         self.assertEqual(written[RUNS_TABLE][0]["error"], "permission denied")
 
 
-REPORTS = [{"uuid": "a"}]
-
-
-@patch("broken_site_report_ml.main.classify_with_bugbug")
 @patch("broken_site_report_ml.main.classify_with_llm")
-@patch(
-    "broken_site_report_ml.main.select_and_translate",
-    return_value=(REPORTS, "2026-01-01T00:00:00"),
-)
+@patch("broken_site_report_ml.main.translate_new_reports")
+@patch("broken_site_report_ml.main.ensure_llm_tables")
 @patch("broken_site_report_ml.main.bigquery.Client")
 class TestMainCommand(TestCase):
     # The arguments the Airflow DAG passes.
@@ -226,48 +219,35 @@ class TestMainCommand(TestCase):
     def invoke(self, args):
         return CliRunner().invoke(job.main, args)
 
-    def test_airflow_command_runs_translation_then_gemini_then_bugbug(
-        self, mock_bq_client, mock_translate, mock_llm, mock_bugbug
+    def test_airflow_command_creates_tables_then_translates_then_classifies(
+        self, mock_bq_client, mock_ensure, mock_translate, mock_llm
     ):
         steps = Mock()
+        steps.attach_mock(mock_ensure, "ensure")
         steps.attach_mock(mock_translate, "translate")
         steps.attach_mock(mock_llm, "llm")
-        steps.attach_mock(mock_bugbug, "bugbug")
 
         result = self.invoke(self.AIRFLOW_ARGS)
 
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertEqual(
-            [call[0] for call in steps.mock_calls], ["translate", "llm", "bugbug"]
+            [call[0] for call in steps.mock_calls], ["ensure", "translate", "llm"]
         )
         client = mock_bq_client.return_value
         mock_llm.assert_called_once_with(client, DATASET, job.LLM_DEFAULT_MAX_REPORTS)
-        mock_bugbug.assert_called_once_with(client, DATASET, REPORTS)
-
-    def test_a_gemini_failure_fails_the_job_after_bugbug_has_run(
-        self, mock_bq_client, mock_translate, mock_llm, mock_bugbug
-    ):
-        mock_llm.side_effect = RuntimeError("permission denied")
-
-        result = self.invoke(self.AIRFLOW_ARGS)
-
-        mock_bugbug.assert_called_once()
-        self.assertNotEqual(result.exit_code, 0)
-        self.assertEqual(str(result.exception), "permission denied")
 
     def test_nothing_is_classified_when_translation_fails(
-        self, mock_bq_client, mock_translate, mock_llm, mock_bugbug
+        self, mock_bq_client, mock_ensure, mock_translate, mock_llm
     ):
         mock_translate.side_effect = RuntimeError("translation failed")
 
         result = self.invoke(self.AIRFLOW_ARGS)
 
         mock_llm.assert_not_called()
-        mock_bugbug.assert_not_called()
         self.assertNotEqual(result.exit_code, 0)
 
-    def test_llm_only_skips_translation_and_bugbug(
-        self, mock_bq_client, mock_translate, mock_llm, mock_bugbug
+    def test_llm_only_skips_translation(
+        self, mock_bq_client, mock_ensure, mock_translate, mock_llm
     ):
         result = self.invoke(
             self.AIRFLOW_ARGS + ["--llm_only", "--llm_max_reports", "20"]
@@ -275,5 +255,4 @@ class TestMainCommand(TestCase):
 
         self.assertEqual(result.exit_code, 0, result.output)
         mock_translate.assert_not_called()
-        mock_bugbug.assert_not_called()
         mock_llm.assert_called_once_with(mock_bq_client.return_value, DATASET, 20)
