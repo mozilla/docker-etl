@@ -8,8 +8,8 @@ the data supports. So the unit is a property of the recipe, and the recipe decla
 What the declared name MEANS is a property of the application: the same name need not resolve to the
 same column across apps, and the tables it has to be read from differ per app too. So resolution is
 keyed on the (app, randomization unit) pair. Adding an app is a row here (plus, if it reads
-enrollment from a table of its own, a row in `ENROLLMENT_TABLES` below) rather than a change to the
-SQL generation.
+enrollment from a table of its own, a row in `ENROLLMENT_TABLES` below, and, for a mobile app, one
+row per channel in `CHANNEL_DATASETS`) rather than a change to the SQL generation.
 
 A pair with no row is refused. A default would pick a grain, produce intervals from it, and give no
 sign the grain was wrong, which is the failure this module exists to prevent.
@@ -125,3 +125,22 @@ def enrollment_table(app_name):
         return ENROLLMENT_TABLES[app_name]
     except KeyError:
         raise ValueError(f"no enrollment table known for app {app_name!r}") from None
+
+
+# The BigQuery dataset holding one mobile app id's own channel data. Keyed on the app id itself
+# (what the mirror's `app_id` column reports for a recipe) rather than on (app, channel), since the
+# app id already names the channel: Experimenter assigns one app id per channel through each app's
+# own `channel_app_id` (`APPLICATION_CONFIG_FENIX` / `APPLICATION_CONFIG_IOS` in
+# experimenter/experimenter/experiments/constants.py), and these values are copied from there.
+#
+# Desktop has no row here: every desktop channel ships the same `firefox-desktop` app id, and no
+# desktop source is templated on a channel dataset (`sql_generation.is_channel_templated`), so
+# desktop never looks a dataset up through this mapping at all.
+CHANNEL_DATASETS = {
+    "org.mozilla.firefox": "org_mozilla_firefox",
+    "org.mozilla.firefox_beta": "org_mozilla_firefox_beta",
+    "org.mozilla.fenix": "org_mozilla_fenix",
+    "org.mozilla.ios.Firefox": "org_mozilla_ios_firefox",
+    "org.mozilla.ios.FirefoxBeta": "org_mozilla_ios_firefoxbeta",
+    "org.mozilla.ios.Fennec": "org_mozilla_ios_fennec",
+}
