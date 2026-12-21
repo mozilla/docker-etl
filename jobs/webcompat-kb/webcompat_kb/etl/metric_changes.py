@@ -243,6 +243,21 @@ def reverse_apply_diff(input_str: str, diff: str) -> str:
     return "".join(output_lines)
 
 
+def fixup_user_story(user_story: str) -> str:
+    lines = user_story.splitlines(True)
+    output_lines = []
+    fixup_re = re.compile(r"(.*)- (.*)", re.DOTALL)
+    for line in lines:
+        m = fixup_re.match(line)
+        if m:
+            fixed_line = f"{m.group(1)}-{m.group(2)}"
+            logging.info(f"Fixup user_story replacing {line} with {fixed_line}")
+            line = fixed_line
+        output_lines.append(line)
+
+    return "".join(output_lines)
+
+
 def bugs_historic_states(
     bug_data: Mapping[int, BugData],
     changes_by_bug: Mapping[int, list[BugChange]],
@@ -328,9 +343,22 @@ def bugs_historic_states(
                         )
                     setattr(prev, field_change.field_name, field_change.removed)
                 elif field_change.field_name == "cf_user_story":
-                    prev.user_story = reverse_apply_diff(
-                        prev.user_story, field_change.added
-                    )
+                    try:
+                        prev.user_story = reverse_apply_diff(
+                            prev.user_story, field_change.added
+                        )
+                    except ValueError:
+                        # If the patch doesn't apply, try undoing a known issue where bugzilla inserts a space after
+                        # a hyphen in some cases
+                        fixed_user_story = fixup_user_story(prev.user_story)
+                        if fixed_user_story == prev.user_story:
+                            logging.warning(
+                                "Fixup of bad user_story failed, got identical output"
+                            )
+                            raise
+                        prev.user_story = reverse_apply_diff(
+                            fixed_user_story, field_change.added
+                        )
                 else:
                     continue
             prev_changes = change.changes
