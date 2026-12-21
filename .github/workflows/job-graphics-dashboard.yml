@@ -54,7 +54,7 @@ jobs:
           docker build jobs/graphics-dashboard -t us-docker.pkg.dev/moz-fx-data-artifacts-prod/docker-etl/graphics-dashboard:latest
         # yamllint enable
       - name: Push Docker image latest to GAR
-        uses: mozilla/deploy-actions/docker-push@v4.3.2
+        uses: mozilla/deploy-actions/docker-push@ef0f037316873ff408a598f1cd98876dd7851e53 # v6.7.0
         with:
           project_id: moz-fx-data-artifacts-prod
           image_tags: us-docker.pkg.dev/moz-fx-data-artifacts-prod/docker-etl/graphics-dashboard:latest
