@@ -2,6 +2,7 @@
 map_sum_aggregates[OFFSET(95)].map AS ..._sum) is cut down to the probe its
 name says it holds."""
 
+from harness import resolve, table
 from metric_usage import lineage as L
 
 LEAVES = {
@@ -124,3 +125,23 @@ def test_columns_sharing_one_packed_struct_each_keep_their_own_cut():
     for i, m in enumerate("abc"):
         for field in ("key", "value"):
             assert set(out[f"scalar_parent_m{i}_thing_sum"][field]) == {m}
+
+
+def test_unpivot_value_named_for_a_tail_keeps_every_metric():
+    # an UNPIVOT's value column can hold as many metrics as a pack, but each
+    # row is one of them, so load_count is not page_load_count alone
+    leaves = big({"g": "page_load_count"})
+    wide = table("app.wide_v1", {leaf: m for m, leaf in leaves.items()})
+    r = resolve(
+        "SELECT metric, load_count FROM `moz-fx-data-shared-prod.app.wide_v1` "
+        f"UNPIVOT(load_count FOR metric IN ({', '.join(leaves.values())}))",
+        wide,
+    )
+    assert L.narrow_outputs(r.out, leaves) == 0
+    assert set(r.carried("load_count")) == set(leaves)
+
+    # nor in a table built from that one
+    sql = "SELECT SUM(load_count) AS load_count_sum FROM `moz-fx-data-shared-prod.app.long_v1`"
+    r = resolve(sql, r.shape_for("app.long_v1"))
+    assert L.narrow_outputs(r.out, leaves) == 0
+    assert set(r.carried("load_count_sum")) == set(leaves)

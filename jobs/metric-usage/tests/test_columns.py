@@ -440,6 +440,37 @@ def test_each_pivot_aggregate_has_its_own_columns():
     assert r.uses["b.count"].role == "filter"
 
 
+def test_pivot_lists_every_aggregate_of_a_value_before_the_next_value():
+    # BigQuery gives s_x, c_x, s_y, c_y, and a UNION lines columns up by position
+    r = resolve(
+        f"""
+        SELECT 0 AS w1, 0 AS w2, 0 AS w3, 0 AS w4
+        UNION ALL
+        SELECT * FROM (SELECT a_count, b_count, 'x' AS k FROM {FLAT_TBL})
+        PIVOT(SUM(a_count) AS s, SUM(b_count) AS c FOR k IN ('x', 'y'))""",
+        COUNTS,
+    )
+    assert [set(r.carried(w)) for w in ("w1", "w2", "w3", "w4")] == [
+        {"a.count"},
+        {"b.count"},
+        {"a.count"},
+        {"b.count"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "pivot", ["", "UNPIVOT(v FOR m IN (a, b))", "PIVOT(SUM(a) FOR b IN (1, 2))"]
+)
+def test_column_named_for_its_table_is_the_column_under_a_pivot(pivot):
+    # events is both the table's implicit alias and one of its columns
+    tbl = table("app.events", {"events": "ev", "a": "a.count", "b": "b.count"})
+    r = resolve(f"SELECT events FROM `moz-fx-data-shared-prod.app.events` {pivot}", tbl)
+    assert set(r.columns) == {"events"}
+    assert set(r.carried("events")) == {"ev"}
+    assert r.uses["ev"].role == "output"
+    assert r.uses["ev"].named
+
+
 def test_pivot_aggregate_over_a_struct_field():
     # st is read by the aggregate, so it is not a grouping column
     r = resolve(

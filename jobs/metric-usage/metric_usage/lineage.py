@@ -170,9 +170,9 @@ MAX_CYCLE_PASSES = 10
 # A column fed by this many metrics or more is a candidate for narrowing by name.
 # See narrow().
 NARROW_MIN = 5
-# A column of this many metrics or more can only be a positional pack, so
-# narrow() may match it by the tail of a probe's name; a real sum such as
-# search_with_ads_count_all is a dozen or so
+# A column of this many metrics or more is a positional pack, unless it came
+# through an UNPIVOT (Leaf.unpivoted), so narrow() may match it by the tail of a
+# probe's name; a real sum such as search_with_ads_count_all is a dozen or so
 PACK_MIN = 50
 
 SQL_ROOT = CACHE / "generated_sql" / "sql"
@@ -219,7 +219,9 @@ GENERATED_RE = re.compile(r"Generated (?:via|by) `?\.?/?bqetl generate ([a-z_]+)
 
 
 class Leaf(dict):
-    pass
+    # Whether any of it came through an UNPIVOT's value column, whose rows are
+    # each one of its metrics, so that narrow() does not take it for a pack
+    unpivoted = False
 
 
 EMPTY = Leaf()
@@ -383,7 +385,8 @@ def unpivoted(s, pivot):
                 read.append(n)
                 merge_into(acc[i], flatten(s[n]))
     for v, a in zip(values, acc):
-        out[v] = mark(flatten(a), named=False)
+        a.unpivoted = bool(a)
+        out[v] = mark(a, named=False)
     for n in names:
         out[n] = EMPTY
     touch = Leaf()
@@ -429,11 +432,10 @@ def pivoted(s, pivot):
     for n in group:
         merge_into(touch, mark(flatten(s[n]), named=False))
     for f, key in zip(fields, keys):
-        for agg, acc in zip(aggs, cells):
-            cell = Leaf(acc)
-            merge_into(cell, key)
-            cell = mark(cell, transformed=True)
-            for v in f.expressions:
+        split = [mark(merge_into(merge_into(Leaf(), acc), key), transformed=True) for acc in cells]
+        # BigQuery lists every aggregate of one value before the next value's
+        for v in f.expressions:
+            for agg, cell in zip(aggs, split):
                 out[pivot_column_name(v, agg)] = cell
     return out, list(s), touch
 
@@ -502,6 +504,8 @@ def struct_field_value(e):
 
 
 def merge_into(acc, leaf):
+    if leaf.unpivoted:
+        acc.unpivoted = True
     for mid, val in leaf.items():
         held = acc.get(mid)
         if held is None:
@@ -531,7 +535,7 @@ def flatten(shape):
 def mark(leaf, transformed=None, named=None):
     if not leaf:
         return leaf
-    return Leaf(
+    out = Leaf(
         {
             m: (
                 h,
@@ -542,6 +546,8 @@ def mark(leaf, transformed=None, named=None):
             for m, (h, v, t, n) in leaf.items()
         }
     )
+    out.unpivoted = leaf.unpivoted
+    return out
 
 
 def bulk(shape):
@@ -964,7 +970,7 @@ class Resolver:
             # is the column: in `FROM firefox_desktop.events, UNNEST(events)
             # AS event` it is the events array, not the row.
             if (
-                isinstance(src, exp.Table)
+                isinstance(unwrap(src), exp.Table)
                 and isinstance(whole, dict)
                 and not isinstance(whole, Leaf)
                 and parts[0] in whole
@@ -1998,6 +2004,7 @@ def resolve_events(leaf, events):
     if not any(isinstance(k, tuple) and k[0] == "lit" for k in leaf):
         return leaf
     out = Leaf({k: v for k, v in leaf.items() if not (isinstance(k, tuple) and k[0] == "lit")})
+    out.unpivoted = leaf.unpivoted
     by_app = collections.defaultdict(lambda: collections.defaultdict(list))
     for k, v in leaf.items():
         if isinstance(k, tuple) and k[0] == "lit":
@@ -2907,7 +2914,7 @@ def narrow(path, leaf, leaves):
         path.pop()
     name = path[-1].lower()
     hits = {m: leaves[m] for m in leaf if leaves.get(m) and leaves[m] in name}
-    if not hits and len(leaf) >= PACK_MIN:
+    if not hits and len(leaf) >= PACK_MIN and not leaf.unpivoted:
         # Some columns drop the probe's first words: search_content_urlbar_sum
         # is browser_search_content_urlbar, ad_clicks browser_search_ad_clicks.
         # Then the longest tail of two or more words in the name decides.
@@ -2977,16 +2984,14 @@ def carried_shape(table_id, out):
     specific to a metric stays so."""
     shape = {}
     for path, leaf in output_paths(out):
-        insert(
-            shape,
-            list(path),
-            Leaf(
-                {
-                    m: (h + 1, f"{table_id}:{'.'.join(path)}", False, n)
-                    for m, (h, v, t, n) in leaf.items()
-                }
-            ),
+        carried = Leaf(
+            {
+                m: (h + 1, f"{table_id}:{'.'.join(path)}", False, n)
+                for m, (h, v, t, n) in leaf.items()
+            }
         )
+        carried.unpivoted = leaf.unpivoted
+        insert(shape, list(path), carried)
     return shape
 
 
