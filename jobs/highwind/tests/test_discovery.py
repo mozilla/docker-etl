@@ -126,6 +126,7 @@ def mirror_row(**overrides):
         **{
             "slug": "a-slug",
             "app_name": "firefox_desktop",
+            "app_id": "firefox-desktop",
             "randomization_unit": "normandy_id",
             "start_date": AS_OF - datetime.timedelta(days=30),
             "end_date": None,
@@ -234,6 +235,52 @@ def test_an_experiment_with_no_segment_config_carries_no_segments():
     assert experiment.segment_names == ()
 
 
+def test_an_experiment_carries_its_own_dataset_from_the_mirrors_app_id():
+    experiments, _ = discovery.discover(
+        FakeClient(
+            [
+                mirror_row(
+                    app_name="fenix",
+                    randomization_unit="nimbus_id",
+                    app_id="org.mozilla.firefox_beta",
+                )
+            ]
+        ),
+        AS_OF,
+    )
+
+    (experiment,) = experiments
+    assert experiment.dataset == "org_mozilla_firefox_beta"
+
+
+def test_a_desktop_experiment_carries_no_dataset():
+    # Desktop ships one app id on every channel and no desktop source is templated on a channel
+    # dataset, so desktop never looks one up, however its app id would resolve.
+    experiments, _ = discovery.discover(FakeClient([mirror_row()]), AS_OF)
+
+    (experiment,) = experiments
+    assert experiment.dataset is None
+
+
+@pytest.mark.parametrize(
+    "app_id, dataset",
+    [
+        ("org.mozilla.firefox", "org_mozilla_firefox"),
+        ("org.mozilla.firefox_beta", "org_mozilla_firefox_beta"),
+        ("org.mozilla.fenix", "org_mozilla_fenix"),
+        ("org.mozilla.ios.Firefox", "org_mozilla_ios_firefox"),
+        ("org.mozilla.ios.FirefoxBeta", "org_mozilla_ios_firefoxbeta"),
+        ("org.mozilla.ios.Fennec", "org_mozilla_ios_fennec"),
+    ],
+)
+def test_channel_dataset_looks_up_a_known_mobile_app_id(app_id, dataset):
+    assert discovery.channel_dataset(app_id) == dataset
+
+
+def test_channel_dataset_refuses_an_unknown_app_id():
+    assert discovery.channel_dataset("org.mozilla.unknown") is None
+
+
 def test_a_randomization_unit_with_no_analysis_unit_is_skipped_not_defaulted():
     # The refusal is the point: analysing at a grain the recipe did not randomize on produces
     # intervals that look no different from correct ones.
@@ -248,6 +295,44 @@ def test_a_randomization_unit_with_no_analysis_unit_is_skipped_not_defaulted():
     assert refused is None
     assert "firefox_desktop" in why
     assert "nimbus_id" in why
+
+
+def test_an_experiment_with_no_app_id_is_skipped_not_defaulted():
+    # The refusal is the point: defaulting an unknown channel to release would silently analyse a
+    # beta or nightly recipe against the wrong data.
+    experiments, skipped = discovery.discover(FakeClient([mirror_row(app_id=None)]), AS_OF)
+
+    assert experiments == []
+    assert len(skipped) == 1
+    slug, why, refused = skipped[0]
+    assert slug == "a-slug"
+    assert refused is None
+    assert "app_id" in why
+
+
+def test_a_mobile_experiment_with_an_unknown_app_id_is_skipped_not_defaulted():
+    # The refusal is the point: a mobile app id this job has no channel dataset constant for
+    # must not fall back to anything, the same as a missing app id.
+    experiments, skipped = discovery.discover(
+        FakeClient(
+            [
+                mirror_row(
+                    app_name="fenix",
+                    randomization_unit="nimbus_id",
+                    app_id="org.mozilla.unknown",
+                )
+            ]
+        ),
+        AS_OF,
+    )
+
+    assert experiments == []
+    assert len(skipped) == 1
+    slug, why, refused = skipped[0]
+    assert slug == "a-slug"
+    assert refused is None
+    assert "org.mozilla.unknown" in why
+    assert "channel dataset" in why
 
 
 def end_date_clause():
