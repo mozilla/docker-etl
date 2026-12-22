@@ -1,4 +1,4 @@
-FROM python:3.10
+FROM python:3.11
 LABEL MAINTAINER = "Julio Moscon <jmoscon@mozilla.com>"
 
 # https://github.com/mozilla-services/Dockerflow/blob/master/docs/building-container.md
