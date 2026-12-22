@@ -70,6 +70,7 @@ import hashlib
 import json
 import pathlib
 import re
+from typing import NamedTuple
 
 import yaml
 
@@ -223,6 +224,12 @@ class Leaf(dict):
     # each one of its metrics, so that narrow() does not take it for a pack
     unpivoted = False
 
+    def like(self, items):
+        """A Leaf of items made from this one's, unpivoted if this one is."""
+        out = Leaf(items)
+        out.unpivoted = self.unpivoted
+        return out
+
 
 EMPTY = Leaf()
 
@@ -248,25 +255,6 @@ SCALAR_ARRAY_FUNCS = (
 ROWS = object()
 # Names Holds.grouping the same way
 GROUPING = object()
-
-
-class Pivoted:
-    """One FROM or JOIN reference read through PIVOT or UNPIVOT: the source it
-    reads and the pivot. Kept per reference, since two references to one CTE
-    share its Scope and only one may be pivoted."""
-
-    __slots__ = ("src", "pivot")
-
-    def __init__(self, src, pivot):
-        self.src = src
-        self.pivot = pivot
-
-
-def unwrap(src):
-    """The source a reference reads, without its pivots."""
-    while isinstance(src, Pivoted):
-        src = src.src
-    return src
 
 
 class Holds:
@@ -325,28 +313,13 @@ def is_map_element(leaf, unnest):
     return False
 
 
-def tuple_items(nodes):
-    """The columns of each node, a column or a tuple of them: UNPIVOT's
-    (v1, v2) FOR k IN ((a, b), (c, d)) lines values up by position. A single
-    parenthesized column, (v) or (a), is the column."""
-    out = []
-    for n in nodes:
-        while isinstance(n, exp.Paren):
-            n = n.this
-        out += n.expressions if isinstance(n, exp.Tuple) else [n]
-    return out
-
-
 def reference_alias(n):
     """The name the SELECT reads a FROM or JOIN item by: a pivot's alias when
-    it has one (`flat UNPIVOT(...) AS u` is u), else the item's own.
-    BigQuery's UNNEST(x) AS e keeps e as the alias's column, so alias_or_name
-    is empty for it."""
-    alias = n.alias_or_name or ""
+    it has one (`flat UNPIVOT(...) AS u` is u), else the item's own."""
+    alias = n.alias_or_name
     if not alias and isinstance(n, exp.Unnest):
-        a = n.args.get("alias")
-        cols = a.columns if a is not None else []
-        alias = cols[0].name if cols else ""
+        # BigQuery's UNNEST(x) AS e keeps e as the alias's column
+        alias = next(iter(n.alias_column_names), "")
     for p in n.args.get("pivots") or []:
         alias = p.alias or alias
     return alias
@@ -359,124 +332,7 @@ def from_and_joins(select):
     return out + [j.this for j in select.args.get("joins") or []]
 
 
-def unpivoted(s, pivot):
-    """(shape, columns read, what naming them touches) once UNPIVOT(value FOR
-    name IN (a, b)) turns the columns of shape s into rows: value holds what a
-    and b held, name holds column names, and a and b are gone. A reader of
-    value reads a and b in bulk, as through a star: which of them it means is
-    data in name, so value's metrics are not named (the query with the
-    UNPIVOT names a and b)."""
-    values = [c.name.lower() for c in tuple_items(pivot.expressions)]
-    acc = [Leaf() for _ in values]
-    out = dict(s)
-    names, read = [], []
-    for f in pivot.args.get("fields") or []:
-        if not isinstance(f, exp.In):
-            continue
-        names.append(f.this.name.lower())
-        for entry in f.expressions:
-            if isinstance(entry, exp.PivotAlias):
-                entry = entry.this
-            for i, c in enumerate(tuple_items([entry])):
-                n = c.name.lower()
-                out.pop(n, None)
-                if n not in s or i >= len(acc):
-                    continue
-                read.append(n)
-                merge_into(acc[i], flatten(s[n]))
-    for v, a in zip(values, acc):
-        a.unpivoted = bool(a)
-        out[v] = mark(a, named=False)
-    for n in names:
-        out[n] = EMPTY
-    touch = Leaf()
-    for n in read:
-        merge_into(touch, referenced(s[n], n))
-    return out, read, touch
-
-
-def pivoted(s, pivot):
-    """(shape, columns read, what reading them touches) once PIVOT(SUM(x) [AS
-    a] FOR k IN ('p' [AS q])) turns rows of shape s into columns. Each new
-    column, p (or a_p with an alias, as BigQuery names them), holds its own
-    aggregate of x where k is p, so x and k. The columns an aggregate reads
-    (st for SUM(st.x)) and k are gone, and the rest group the rows: reading
-    the result reads them too, as a GROUP BY would, but in bulk, since the
-    query does not name them."""
-    aggs = list(pivot.expressions)
-    touch, used, cells = Leaf(), set(), []
-    for agg in aggs:
-        acc = Leaf()
-        for c in agg.find_all(exp.Column):
-            parts = path_parts(c) or []
-            if len(parts) > 1 and parts[0] not in s and parts[1] in s:
-                parts = parts[1:]  # qualified by the source's alias
-            if not parts:
-                continue
-            used.add(parts[0])
-            got = access(s, parts) if parts[0] in s else None
-            if got:
-                merge_into(acc, flatten(got))
-                merge_into(touch, referenced(got, parts[-1]))
-        cells.append(acc)
-    fields = [f for f in pivot.args.get("fields") or [] if isinstance(f, exp.In)]
-    keys = []
-    for f in fields:
-        k = f.this.name.lower()
-        used.add(k)
-        keys.append(flatten(s[k]) if k in s else Leaf())
-        if k in s:
-            merge_into(touch, referenced(s[k], k))
-    group = [n for n in s if n not in used]
-    out = {n: s[n] for n in group}
-    for n in group:
-        merge_into(touch, mark(flatten(s[n]), named=False))
-    for f, key in zip(fields, keys):
-        split = [mark(merge_into(merge_into(Leaf(), acc), key), transformed=True) for acc in cells]
-        # BigQuery lists every aggregate of one value before the next value's
-        for v in f.expressions:
-            for agg, cell in zip(aggs, split):
-                out[pivot_column_name(v, agg)] = cell
-    return out, list(s), touch
-
-
-def pivot_column_name(value, agg):
-    """BigQuery's name for the column PIVOT makes for one IN value and
-    aggregate: the aggregate's alias and an underscore when it has one, then
-    the value's alias, or else the value's own name. A string is itself, a
-    positive number has a leading underscore (1 is _1, so SUM(x) AS s gives
-    s__1), a negative one minus_, a decimal point is _point_, a BOOL is TRUE
-    or FALSE, NULL is NULL, and a DATE is _YYYY_MM_DD. BigQuery requires an
-    alias for any other type."""
-    if isinstance(value, exp.PivotAlias) and value.alias:
-        label = value.alias
-    else:
-        v = value.this if isinstance(value, exp.PivotAlias) else value
-        label = pivot_value_name(v)
-    return (f"{agg.alias}_{label}" if agg.alias else label).lower()
-
-
-def pivot_value_name(v):
-    """The name of one unaliased PIVOT value; see pivot_column_name()."""
-    if is_string(v):
-        return v.this
-    if isinstance(v, exp.Cast) and is_string(v.this):
-        # DATE '2013-11-25', NUMERIC '3.0'
-        if v.to.is_type("date"):
-            return "_" + v.this.this.replace("-", "_")
-        v = exp.Literal.number(v.this.this)
-    if isinstance(v, exp.Neg) and isinstance(v.this, exp.Literal):
-        return "minus_" + v.this.this.replace(".", "_point_")
-    if isinstance(v, exp.Literal):
-        return "_" + v.this.replace(".", "_point_")
-    if isinstance(v, exp.Boolean):
-        return "TRUE" if v.this else "FALSE"
-    if isinstance(v, exp.Null):
-        return "NULL"
-    return v.sql()
-
-
-def from_items(nodes):
+def flatten_joins(nodes):
     """FROM and JOIN items, with those inside a parenthesized join listed on
     their own: (t1 JOIN t2 USING (k)) is a Subquery around t1, which holds the
     join to t2. One under a pivot is kept whole, since the pivot is of the
@@ -487,20 +343,16 @@ def from_items(nodes):
             n.this, (exp.Select, exp.SetOperation)
         )
         if wrapper and not n.args.get("pivots"):
-            out += from_items([n.this])
+            out += flatten_joins([n.this])
         else:
             out.append(n)
-        out += from_items([j.this for j in n.args.get("joins") or []])
+        out += flatten_joins([j.this for j in n.args.get("joins") or []])
     return out
 
 
 def struct_field_value(e):
     """The value of a STRUCT field, without its name (x AS a, a => x)."""
-    if isinstance(e, exp.PropertyEQ):
-        return e.expression
-    if isinstance(e, exp.Alias):
-        return e.this
-    return e
+    return e.expression if isinstance(e, exp.PropertyEQ) else e.unalias()
 
 
 def merge_into(acc, leaf):
@@ -535,7 +387,7 @@ def flatten(shape):
 def mark(leaf, transformed=None, named=None):
     if not leaf:
         return leaf
-    out = Leaf(
+    return leaf.like(
         {
             m: (
                 h,
@@ -546,8 +398,6 @@ def mark(leaf, transformed=None, named=None):
             for m, (h, v, t, n) in leaf.items()
         }
     )
-    out.unpivoted = leaf.unpivoted
-    return out
 
 
 def bulk(shape):
@@ -624,6 +474,132 @@ def insert(tree, parts, leaf):
     if isinstance(node.get(last), dict) and not isinstance(node.get(last), Leaf):
         return
     node[last] = merge_into(node.get(last) or Leaf(), leaf)
+
+
+# --------------------------------------------------------------------- pivots
+
+
+class Pivoted(NamedTuple):
+    """One FROM or JOIN reference read through PIVOT or UNPIVOT. Kept per
+    reference, since two references to one CTE share its Scope and only one may
+    be pivoted."""
+
+    src: object
+    pivot: exp.Pivot
+
+
+def unwrap(src):
+    """The source a reference reads, without its pivots."""
+    while isinstance(src, Pivoted):
+        src = src.src
+    return src
+
+
+def tuple_items(nodes):
+    """The columns of each node, a column or a tuple of them. A single
+    parenthesized column, (v), is the column."""
+    out = []
+    for n in nodes:
+        n = n.unnest()
+        out += n.expressions if isinstance(n, exp.Tuple) else [n]
+    return out
+
+
+def unpivoted(s, pivot):
+    """(shape, columns read, what reading them touches) for shape s under
+    UNPIVOT(value FOR name IN (a, b)): value replaces a and b and holds what
+    both did, and name holds nothing.
+
+    value's metrics are not named, since which one a row holds is data in name.
+    The IN list does name a and b. In UNPIVOT((v1, v2) FOR name IN ((a, b),
+    (c, d))) the values and columns line up by position."""
+    values = {c.name.lower(): Leaf() for c in tuple_items(pivot.expressions)}
+    out = dict(s)
+    names, read, touched = [], [], Leaf()
+    for field in pivot.fields:
+        if not isinstance(field, exp.In):
+            continue
+        names.append(field.this.name.lower())
+        for entry in field.expressions:
+            for held, column in zip(values.values(), tuple_items([entry.unalias()])):
+                c = column.name.lower()
+                if c not in s:
+                    continue
+                out.pop(c, None)
+                read.append(c)
+                merge_into(held, flatten(s[c]))
+                merge_into(touched, referenced(s[c], c))
+    for value, held in values.items():
+        held.unpivoted = bool(held)
+        out[value] = mark(held, named=False)
+    for name in names:
+        out[name] = EMPTY
+    return out, read, touched
+
+
+def pivoted(s, pivot):
+    """(shape, columns read, what reading them touches) for shape s under
+    PIVOT(SUM(x) FOR k IN ('p', 'q')): columns p and q replace x and k, and
+    each holds what both did.
+
+    The other columns stay and group the rows, as in a GROUP BY, so they are
+    read too, but in bulk, since the query does not name them."""
+    touched, used, cells = Leaf(), set(), []
+    for agg in pivot.expressions:
+        cell = Leaf()
+        for column in agg.find_all(exp.Column):
+            parts = path_parts(column) or []
+            if len(parts) > 1 and parts[0] not in s and parts[1] in s:
+                parts = parts[1:]  # qualified by the source's alias
+            if not parts:
+                continue
+            used.add(parts[0])
+            got = access(s, parts)
+            merge_into(cell, flatten(got))
+            merge_into(touched, referenced(got, parts[-1]))
+        cells.append(cell)
+    made = {}
+    for field in pivot.fields:
+        if not isinstance(field, exp.In):
+            continue
+        k = field.this.name.lower()
+        key = s.get(k, EMPTY)
+        used.add(k)
+        merge_into(touched, referenced(key, k))
+        split = [mark(merge_shapes(cell, key), transformed=True) for cell in cells]
+        # BigQuery lists every aggregate of one value before the next value's
+        for value in field.expressions:
+            for agg, cell in zip(pivot.expressions, split):
+                made[pivot_column_name(value, agg)] = cell
+    grouping = {c: v for c, v in s.items() if c not in used}
+    for v in grouping.values():
+        merge_into(touched, mark(flatten(v), named=False))
+    return {**grouping, **made}, list(s), touched
+
+
+def pivot_column_name(value, agg):
+    """BigQuery's name for the column PIVOT makes for one IN value and
+    aggregate: SUM(x) AS s FOR k IN ('p' AS q) gives s_q, and without the
+    aliases p."""
+    label = value.alias or pivot_value_name(value.unalias())
+    return (f"{agg.alias}_{label}" if agg.alias else label).lower()
+
+
+def pivot_value_name(v):
+    """BigQuery's name for a PIVOT value with no alias: 'x' is x, 1.5 is
+    _1_point_5, -1 is minus_1, DATE '2013-11-25' is _2013_11_25, and TRUE and
+    NULL are themselves. Any other type has to have an alias."""
+    if is_string(v):
+        return v.this
+    if isinstance(v, exp.Cast) and is_string(v.this):
+        if v.to.is_type("date"):
+            return "_" + v.this.this.replace("-", "_")
+        v = exp.Literal.number(v.this.this)  # NUMERIC '3.0'
+    if isinstance(v, exp.Neg) and isinstance(v.this, exp.Literal):
+        return "minus_" + v.this.this.replace(".", "_point_")
+    if isinstance(v, exp.Literal):
+        return "_" + v.this.replace(".", "_point_")
+    return v.sql()
 
 
 # ------------------------------------------------------------------ resolving
@@ -743,20 +719,6 @@ class Resolver:
             leaf = Leaf({m: v for m, v in leaf.items() if m in reached or m not in carried})
         merge_into(self.touched, leaf)
 
-    def read_columns(self, src, names):
-        """read_column() of each of names of src, with no node or reader
-        known, in one pass: the rows and grouping count once."""
-        holds = self.holds_of(src)
-        if holds is None or not names:
-            return
-        merge_into(self.touched, holds.rows)
-        if holds.grouping:
-            merge_into(self.touched, holds.grouping)
-        for n in names:
-            leaf = holds.columns.get(n)
-            if leaf:
-                merge_into(self.touched, leaf)
-
     def lift(self, src, key, scope, target):
         """Hold what column key of src held under target of scope: a column a
         star forwards, or a branch's column a union lines up."""
@@ -774,8 +736,7 @@ class Resolver:
             return
         sources = [src for _, src in self.selected(scope)]
         for src in sources:
-            base = unwrap(src)
-            if isinstance(base, Scope) and self.is_held(base):
+            if isinstance(src, Scope) and self.is_held(src):
                 self.source_shape(src, scope)
             holds = self.holds_of(src)
             if holds is None:
@@ -862,15 +823,9 @@ class Resolver:
         self.reads.add(name)
         return self.tables.get(name, {})
 
-    def source_shape(self, src, scope):
-        if isinstance(src, Pivoted):
-            return self.pivot_of(src, scope)[0]
-        return self._source_shape(src, scope)
-
     def sources_of(self, scope):
-        """scope.sources by lowercase alias, with each alias selected() lists
-        naming its source there: a pivoted reference's alias names its Pivoted
-        source."""
+        """scope.sources by lowercase alias, with selected()'s source for each
+        alias it lists, which is Pivoted for a reference under a pivot."""
         key = ("sources", id(scope))
         if key not in self.memo:
             out = {k.lower(): v for k, v in scope.sources.items()}
@@ -881,14 +836,14 @@ class Resolver:
         return self.memo[key]
 
     def pivot_of(self, ref, scope):
-        """(shape, columns read, what naming them touches) for what a PIVOT or
-        UNPIVOT gives from its source's shape, computed once per reference."""
+        """pivoted() or unpivoted() of what a Pivoted reference reads, computed
+        once per reference."""
         key = ("pivoted", id(ref))
         if key not in self.memo:
             s = self.source_shape(ref.src, scope)
             if not isinstance(s, dict) or isinstance(s, Leaf):
                 self.memo[key] = s, [], Leaf()
-            elif ref.pivot.args.get("unpivot"):
+            elif ref.pivot.unpivot:
                 self.memo[key] = unpivoted(s, ref.pivot)
             else:
                 self.memo[key] = pivoted(s, ref.pivot)
@@ -899,12 +854,15 @@ class Resolver:
         every row of the result depends on it, whichever column is read. Each
         pivot of a chain (t UNPIVOT(...) PIVOT(...)) reads the one under it."""
         while isinstance(src, Pivoted):
-            _, read, names = self.pivot_of(src, scope)
-            merge_into(self.touched, names)
-            self.read_columns(src.src, read)
+            _, read, touched = self.pivot_of(src, scope)
+            merge_into(self.touched, touched)
             src = src.src
+            for name in read:
+                self.read_column(src, name)
 
-    def _source_shape(self, src, scope):
+    def source_shape(self, src, scope):
+        if isinstance(src, Pivoted):
+            return self.pivot_of(src, scope)[0]
         if isinstance(src, exp.Table):
             return self.table_shape(src)
         expr = getattr(src, "expression", None)
@@ -1051,18 +1009,11 @@ class Resolver:
 
     def selected(self, scope):
         """[(alias, source)] for what this SELECT reads in its FROM and JOINs,
-        in the order it lists them, with a Pivoted source for an item under
-        PIVOT or UNPIVOT. Items inside a parenthesized join are listed one by
-        one.
+        in order, with a Pivoted source for an item under PIVOT or UNPIVOT.
 
-        Read off the FROM and JOIN nodes rather than scope.selected_sources,
-        which raises when two sources share an alias (every unaliased UNNEST
-        is ""), does not keep the FROM order, and cannot say which reference
-        is pivoted: it lists `base UNPIVOT(...) AS u` as a table named base,
-        not the CTE, and two references to one CTE share its Scope. As a
-        safety net, a node this cannot map is read as sqlglot lists the
-        scope's sources, after the items it could.
-        """
+        Not scope.selected_sources, which raises when two sources share an
+        alias (every unaliased UNNEST is ""), loses the FROM order, and does
+        not say which reference to a CTE is pivoted."""
         return self._items(scope)[0]
 
     def _items(self, scope):
@@ -1072,14 +1023,14 @@ class Resolver:
         if key in self.memo:
             return self.memo[key]
         select = scope.expression
-        nodes = from_items(from_and_joins(select)) if isinstance(select, exp.Select) else []
+        nodes = flatten_joins(from_and_joins(select)) if isinstance(select, exp.Select) else []
         by_expr = {}
         for c in scope.derived_table_scopes + scope.udtf_scopes:
             # a FROM subquery is keyed by its Select and by the Subquery
             # node around it, which is what the FROM holds
             by_expr[id(c.expression)] = c
             by_expr[id(c.expression.parent)] = c
-        out, unmapped, at = [], False, {}
+        out, at, unmapped = [], {}, False
         for n in nodes:
             src = by_expr.get(id(n))
             if src is None and isinstance(n, exp.Table):
@@ -1093,17 +1044,21 @@ class Resolver:
             at[id(n)] = len(out)
             out.append((reference_alias(n).lower(), src))
         if unmapped:
-            try:
-                listed = scope.selected_sources.items()
-            except Exception:
-                listed = []
-            have = {id(unwrap(src)) for _, src in out}
-            for alias, v in listed:
-                src = v[1] if isinstance(v, tuple) else v
-                if id(src) not in have:
-                    out.append((alias.lower(), src))
+            out += self._unlisted(scope, out)
         self.memo[key] = out, at
         return out, at
+
+    def _unlisted(self, scope, items):
+        """The (alias, source) pairs sqlglot lists for scope that items lacks,
+        for a FROM node _items() cannot map, such as a parenthesized join under
+        a pivot."""
+        try:
+            listed = scope.selected_sources.items()
+        except Exception:
+            return []
+        have = {id(unwrap(src)) for _, src in items}
+        pairs = [(a.lower(), v[1] if isinstance(v, tuple) else v) for a, v in listed]
+        return [(a, src) for a, src in pairs if id(src) not in have]
 
     def using(self, scope):
         """[(position, column)] for each column a JOIN ... USING of scope
@@ -1186,8 +1141,8 @@ class Resolver:
             names = list(first) if isinstance(first, dict) and not isinstance(first, Leaf) else []
             merged = first
             for e in node.expressions[1:]:
-                fields = e.expressions if isinstance(e, (exp.Tuple, exp.Struct)) else None
-                if names and fields is not None and len(fields) == len(names):
+                fields = e.expressions if isinstance(e, (exp.Tuple, exp.Struct)) else []
+                if names and len(fields) == len(names):
                     s = {n: self.shape(struct_field_value(x), scope) for n, x in zip(names, fields)}
                 else:
                     s = self.shape(e, scope)
@@ -1569,19 +1524,15 @@ class Resolver:
         # whether what GROUP BY touches is held apart from the rows, for the
         # readers that can see it
         split = held and select.args.get("group") is not None and not regroups(select)
-        if held:
-            # What the FROM and JOINs read decides the rows. Evaluated here, an
-            # UNNEST's array is held for the rows, not for whichever column's
-            # lookup happens to reach it first.
-            with self.holding(scope, ROWS):
-                for _, src in self.selected(scope):
-                    self.source_shape(src, scope)
-                    self.count_pivots(src, scope)
-        else:
-            # What a PIVOT or UNPIVOT names decides the rows too (UNPIVOT drops
-            # NULL values), so it counts with no column of it read:
-            # SELECT COUNT(*) FROM t UNPIVOT(v FOR m IN (a, b))
+        # What the FROM and JOINs read decides the rows, and so does what a
+        # pivot names (UNPIVOT drops NULL values), even with no column of it
+        # read: SELECT COUNT(*) FROM t UNPIVOT(v FOR m IN (a, b))
+        with self.holding(scope, ROWS):
             for _, src in self.selected(scope):
+                if held:
+                    # Evaluated here, an UNNEST's array is held for the rows,
+                    # not for whichever column's lookup reaches it first.
+                    self.source_shape(src, scope)
                 self.count_pivots(src, scope)
         cols = SelectColumns(select)
         for i, proj in enumerate(select.expressions):
@@ -1816,6 +1767,12 @@ class Resolver:
             }
         return value
 
+    def note_star(self, src):
+        """Record a star over src, if it reads a table."""
+        src = unwrap(src)
+        if isinstance(src, exp.Table):
+            self.star_tables.add(norm_table(src, self.project))
+
     def star_fields(self, proj, scope):
         """(fields, origin, complete) for the star proj: the shape of each
         column it selects before EXCEPT and REPLACE, or None when they are not
@@ -1830,11 +1787,10 @@ class Resolver:
             complete = False
         elif isinstance(proj, exp.Column) and proj.table:
             parts = path_parts(proj, drop_star=True)
-            lowered = self.sources_of(scope)
-            if parts and parts[0] in lowered and len(parts) == 1:
-                src = lowered[parts[0]]
-                if isinstance(unwrap(src), exp.Table):
-                    self.star_tables.add(norm_table(unwrap(src), self.project))
+            sources = self.sources_of(scope)
+            if parts and parts[0] in sources and len(parts) == 1:
+                src = sources[parts[0]]
+                self.note_star(src)
                 fields = self.source_shape(src, scope)
                 complete = self.lists_every_column(src)
                 origin = dict.fromkeys(fields, src)
@@ -1848,12 +1804,11 @@ class Resolver:
             # both carry; a later join's same-named column is its own
             using = set(self.using(scope))
             for at, (alias, src) in enumerate(self.selected(scope)):
-                if isinstance(unwrap(src), exp.Table):
-                    self.star_tables.add(norm_table(unwrap(src), self.project))
+                self.note_star(src)
                 s = self.source_shape(src, scope)
                 complete = complete and self.lists_every_column(src)
                 if isinstance(s, Leaf):
-                    fields[(alias or "").lower()] = s
+                    fields[alias] = s
                     complete = False
                 elif isinstance(s, dict):
                     for k, v in s.items():
@@ -1903,9 +1858,9 @@ class Resolver:
             if (
                 isinstance(base, exp.Table)
                 and self.holds_of(src) is None
-                and (base is src or k in self.table_shape(base))
+                # not a column a pivot makes
+                and k in self.table_shape(base)
             ):
-                # a pivot's own value columns are not the table's
                 cols.bare.add(k)
             if held:
                 self.lift(src, k, scope, k)
@@ -2003,8 +1958,7 @@ def resolve_events(leaf, events):
     """
     if not any(isinstance(k, tuple) and k[0] == "lit" for k in leaf):
         return leaf
-    out = Leaf({k: v for k, v in leaf.items() if not (isinstance(k, tuple) and k[0] == "lit")})
-    out.unpivoted = leaf.unpivoted
+    out = leaf.like({k: v for k, v in leaf.items() if not (isinstance(k, tuple) and k[0] == "lit")})
     by_app = collections.defaultdict(lambda: collections.defaultdict(list))
     for k, v in leaf.items():
         if isinstance(k, tuple) and k[0] == "lit":
@@ -2930,19 +2884,15 @@ def narrow(path, leaf, leaves):
 
 
 def narrow_outputs(out, leaves):
-    """narrow() every output column of out, in place; the number cut.
-    Columns can share one struct (every map_sum_aggregates[OFFSET(i)].map is
-    the same {key, value}), so the dicts on a column's path are copied before
-    its cut goes in, or every column would end with the last one's."""
+    """narrow() every output column of out, in place; the number cut."""
+    # Columns can share one struct (every map_sum_aggregates[OFFSET(i)].map is
+    # the same {key, value}), and each needs its own to be cut.
+    out.update(copy_shape(out))
     cuts = 0
     for path, leaf in list(output_paths(out)):
         cut, did = narrow(path, leaf, leaves)
         if did:
-            node = out
-            for p in path[:-1]:
-                node[p] = dict(node[p])
-                node = node[p]
-            node[path[-1]] = cut
+            put(out, path, cut)
             cuts += 1
     return cuts
 
@@ -2952,10 +2902,8 @@ def leaf_tail(leaf, name):
     with _sum after it, as a map_sum pack names its columns. Not with any
     other word, nor a tail anywhere in the name: search_count_all and
     ad_clicks_count_all add up many probes."""
-    words = leaf.split("_")
-    for i in range(1, len(words) - 1):
-        tail = "_".join(words[i:])
-        if name in (tail, tail + "_sum"):
+    for tail in (name, name.removesuffix("_sum")):
+        if "_" in tail and leaf.endswith("_" + tail):
             return tail
     return None
 
@@ -2984,14 +2932,16 @@ def carried_shape(table_id, out):
     specific to a metric stays so."""
     shape = {}
     for path, leaf in output_paths(out):
-        carried = Leaf(
-            {
-                m: (h + 1, f"{table_id}:{'.'.join(path)}", False, n)
-                for m, (h, v, t, n) in leaf.items()
-            }
+        insert(
+            shape,
+            list(path),
+            leaf.like(
+                {
+                    m: (h + 1, f"{table_id}:{'.'.join(path)}", False, n)
+                    for m, (h, v, t, n) in leaf.items()
+                }
+            ),
         )
-        carried.unpivoted = leaf.unpivoted
-        insert(shape, list(path), carried)
     return shape
 
 

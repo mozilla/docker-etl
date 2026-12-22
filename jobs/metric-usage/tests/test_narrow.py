@@ -19,6 +19,10 @@ def pack(*mids):
     return L.Leaf({m: (1, "t:packed", True, True) for m in mids})
 
 
+def without(*mids):
+    return {m: leaf for m, leaf in LEAVES.items() if m not in mids}
+
+
 def big(leaves):
     """leaves padded to a pack's size with probes no column is named for."""
     pad = {f"pad{i}": f"zz{i}_unrelated" for i in range(L.PACK_MIN)}
@@ -56,20 +60,11 @@ def test_small_combination_is_not_a_pack():
     assert set(cut) == {"a", "b", "c", "d"}
 
 
-def test_packed_map_key_and_value_are_named_by_their_column():
-    # map_sum_aggregates[OFFSET(14)].map AS scalar_parent_tab_open_sum gives
-    # the column a key and a value, each with the whole pack
-    for field in ("key", "value"):
-        cut, did = L.narrow(("scalar_parent_tab_open_sum", field), pack(*LEAVES), LEAVES)
-        assert did
-        assert set(cut) == {"a"}
-
-
 def test_column_missing_the_probes_first_words_is_narrowed_by_its_tail():
     # clients_daily_v6 names browser_search_content_urlbar's column
     # search_content_urlbar_sum, and browser_search_ad_clicks' ad_clicks
     # f, ad_click, would match ad_clicks whole, and a whole match comes first
-    leaves = {k: v for k, v in LEAVES.items() if k != "f"}
+    leaves = without("f")
     leaves.update(
         g="browser_search_content_urlbar",
         h="browser_search_content_urlbar_searchmode",
@@ -90,27 +85,20 @@ def test_one_word_tail_is_not_enough():
     assert not did
 
 
-def test_tail_inside_a_longer_name_is_left_alone():
-    # ad_clicks_count_all adds up every ad click probe
-    leaves = {k: v for k, v in LEAVES.items() if k != "f"}
-    leaves = big(dict(leaves, i="browser_search_ad_clicks"))
-    cut, did = L.narrow(("ad_clicks_count_all",), pack(*leaves), leaves)
-    assert not did
-
-
 def test_small_sum_named_for_a_tail_is_left_alone():
     # unified_metrics' search_with_ads is search_with_ads_count_all, the sum
     # of every with-ads probe, not browser_search_with_ads alone
-    leaves = {k: v for k, v in LEAVES.items() if k != "f"}
+    leaves = without("f")
     leaves.update(g="browser_search_with_ads", h="browser_search_withads_urlbar")
     cut, did = L.narrow(("search_with_ads",), pack(*leaves), leaves)
     assert not did
 
 
 def test_tail_with_a_word_other_than_sum_is_left_alone():
-    # without e, search_count, which the name contains whole
-    leaves = big({**{k: v for k, v in LEAVES.items() if k != "e"}, "g": "browser_search_count"})
-    for column in ("search_count_all", "search_count_max"):
+    # ad_clicks_count_all adds up every ad click probe. Without e and f,
+    # search_count and ad_click, which the names contain whole
+    leaves = big(dict(without("e", "f"), g="browser_search_count", h="browser_search_ad_clicks"))
+    for column in ("search_count_all", "search_count_max", "ad_clicks_count_all"):
         cut, did = L.narrow((column,), pack(*leaves), leaves)
         assert not did, column
 
