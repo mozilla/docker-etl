@@ -16,6 +16,8 @@ METRICS = table(
     },
 )
 TBL = "`moz-fx-data-shared-prod.app_stable.metrics_v1`"
+# Completed with a table name: {APP}.t1`
+APP = "`moz-fx-data-shared-prod.app"
 
 
 def test_named_column_reaches_output():
@@ -46,7 +48,7 @@ def test_star_forwards_every_column_in_bulk():
     assert r.stars == {METRICS[0]}
 
 
-FLAT = table("app.flat_v1", {"a_count": "a.count", "c_name": "c.name"})
+FLAT = table("app.flat_v1", {"a_count": "a.count", "c_name": "c.name", "b_count": "b.count"})
 FLAT_TBL = "`moz-fx-data-shared-prod.app.flat_v1`"
 
 
@@ -220,6 +222,296 @@ def test_unnest_bare_field_through_a_cte_reaches_output():
     assert set(r.carried("with_hits")) == {"l.hits"}
     assert set(r.carried("mean_hits")) == {"l.hits"}
     assert r.uses["l.hits"].role == "output"
+
+
+@pytest.mark.parametrize("second", ["STRUCT(metrics.counter.b_count)", "(metrics.counter.b_count)"])
+def test_array_of_structs_lines_later_elements_up_by_position(second):
+    # BigQuery names an array literal's struct fields after its first element,
+    # so the second element's unnamed field is x too. Positions are not kept,
+    # so every element reads as all of them (narrow() then cuts by name).
+    r = resolve(
+        f"""
+        WITH packed AS (SELECT [STRUCT(metrics.counter.a_count AS x), {second}] AS arr FROM {TBL})
+        SELECT arr[OFFSET(0)].x AS first, arr[OFFSET(1)].x AS second FROM packed""",
+        METRICS,
+    )
+    assert set(r.carried("first")) == {"a.count", "b.count"}
+    assert set(r.carried("second")) == {"a.count", "b.count"}
+
+
+def test_unpivot_value_holds_the_unpivoted_columns():
+    r = resolve(
+        f"""
+        WITH base AS (
+          SELECT client_info.client_id, metrics.counter.a_count AS a, metrics.counter.b_count AS b
+          FROM {TBL})
+        SELECT client_id, metric, value FROM base UNPIVOT(value FOR metric IN (a, b))""",
+        METRICS,
+    )
+    assert set(r.carried("value")) == {"a.count", "b.count"}
+    assert set(r.carried("client_id")) == {"client_id"}
+    assert r.carried("metric") == {}
+    # which metric a row of value holds is data in metric, so a reader of
+    # value uses them in bulk; this query names each in the IN list
+    assert not any(c.named for c in r.carried("value").values())
+    assert r.uses["a.count"] == ("output", True, False, f"{METRICS[0]}:metrics.counter.a_count")
+
+
+def test_unpivot_of_tuples_lines_values_up_by_position():
+    r = resolve(
+        f"""
+        SELECT v1, v2 FROM (
+          SELECT metrics.counter.a_count AS a, metrics.string.c_name AS c,
+                 metrics.counter.b_count AS b, metrics.boolean.d_on AS d
+          FROM {TBL})
+        UNPIVOT((v1, v2) FOR k IN ((a, c) AS 'x', (b, d) AS 'y'))""",
+        METRICS,
+    )
+    assert set(r.carried("v1")) == {"a.count", "b.count"}
+    assert set(r.carried("v2")) == {"c.name", "d.on"}
+
+
+PIVOT_BASE = f"""
+WITH base AS (
+  SELECT client_info.client_id, metrics.counter.a_count AS a, metrics.counter.b_count AS b,
+         metrics.string.c_name AS k, [1] AS arr
+  FROM {TBL})
+"""
+
+
+def test_only_the_unpivoted_reference_to_a_cte_is_unpivoted():
+    # both references share the CTE's scope; x is the CTE as it is
+    r = resolve(
+        PIVOT_BASE + "SELECT x.a AS xa, u.value FROM base AS x "
+        "JOIN base UNPIVOT(value FOR metric IN (a, b)) AS u USING (client_id)",
+        METRICS,
+    )
+    assert set(r.carried("xa")) == {"a.count"}
+    assert set(r.carried("value")) == {"a.count", "b.count"}
+    assert r.uses["a.count"].role == "output"
+
+
+def test_unpivoted_subquery_beside_an_unaliased_unnest():
+    # both are unaliased sources to sqlglot; u is the subquery
+    r = resolve(
+        f"""
+        SELECT u.value FROM (
+          SELECT metrics.counter.a_count AS a, metrics.counter.b_count AS b, [1] AS arr FROM {TBL})
+        UNPIVOT(value FOR metric IN (a, b)) AS u
+        CROSS JOIN UNNEST(u.arr)""",
+        METRICS,
+    )
+    assert set(r.carried("value")) == {"a.count", "b.count"}
+
+
+def test_pivot_columns_hold_the_aggregate_and_what_it_splits_on():
+    r = resolve(
+        PIVOT_BASE + "SELECT p.s_xx AS v, p.client_id AS cid FROM "
+        "(SELECT client_id, a, k FROM base) "
+        "PIVOT(SUM(a) AS s FOR k IN ('x' AS xx, 'y')) AS p",
+        METRICS,
+    )
+    assert set(r.carried("v")) == {"a.count", "c.name"}
+    assert r.carried("v")["a.count"].transformed
+    assert set(r.carried("cid")) == {"client_id"}
+
+
+def test_unpivot_counts_with_no_column_of_it_read():
+    # UNPIVOT drops NULL values, so a_count and b_count decide the rows
+    r = resolve(
+        f"SELECT COUNT(*) AS n FROM {FLAT_TBL} UNPIVOT(v FOR m IN (a_count, b_count))", FLAT
+    )
+    assert {m: u.role for m, u in r.uses.items()} == {"a.count": "filter", "b.count": "filter"}
+
+
+def test_star_through_an_unpivot_forwards_table_columns_as_bare():
+    # as without the UNPIVOT, ORDER BY names the c_name a star forwards
+    sql = f"SELECT * FROM {FLAT_TBL} {{}} ORDER BY c_name"
+    plain = resolve(sql.format(""), FLAT)
+    pivoted = resolve(sql.format("UNPIVOT(v FOR m IN (a_count, b_count))"), FLAT)
+    assert plain.uses["c.name"].named
+    assert pivoted.uses["c.name"].named
+
+
+# BigQuery's PIVOT docs: the aggregate's alias and an underscore, if it has
+# one, then the value's alias or name
+@pytest.mark.parametrize(
+    "agg, values, column",
+    [
+        ("SUM(a_count)", "(-1.5, 2)", "minus_1_point_5"),
+        ("SUM(a_count)", "(1.5, 2)", "_1_point_5"),
+        ("SUM(a_count)", "(TRUE, FALSE)", "`TRUE`"),
+        ("SUM(a_count)", "(NULL, 1)", "`NULL`"),
+        ("SUM(a_count)", "(DATE '2013-11-25')", "_2013_11_25"),
+        ("SUM(a_count) AS s", "(1, 2)", "s__1"),
+    ],
+)
+def test_pivot_column_names_follow_bigquery(agg, values, column):
+    r = resolve(
+        f"SELECT p.{column} AS v FROM (SELECT a_count, 1 AS k FROM {FLAT_TBL}) "
+        f"PIVOT({agg} FOR k IN {values}) AS p",
+        FLAT,
+    )
+    assert set(r.carried("v")) == {"a.count"}
+    assert r.uses["a.count"].role == "output"
+
+
+def test_pivot_lists_every_aggregate_of_a_value_before_the_next_value():
+    # BigQuery gives s_x, c_x, s_y, c_y, and a UNION lines columns up by position
+    r = resolve(
+        f"""
+        SELECT 0 AS w1, 0 AS w2, 0 AS w3, 0 AS w4
+        UNION ALL
+        SELECT * FROM (SELECT a_count, b_count, 'x' AS k FROM {FLAT_TBL})
+        PIVOT(SUM(a_count) AS s, SUM(b_count) AS c FOR k IN ('x', 'y'))""",
+        FLAT,
+    )
+    assert [set(r.carried(w)) for w in ("w1", "w2", "w3", "w4")] == [
+        {"a.count"},
+        {"b.count"},
+        {"a.count"},
+        {"b.count"},
+    ]
+
+
+@pytest.mark.parametrize("pivot", ["UNPIVOT(v FOR m IN (a, b))", "PIVOT(SUM(a) FOR b IN (1, 2))"])
+def test_column_named_for_its_table_is_the_column_under_a_pivot(pivot):
+    # events is both the table's implicit alias and one of its columns
+    tbl = table("app.events", {"events": "ev", "a": "a.count", "b": "b.count"})
+    r = resolve(f"SELECT events FROM `moz-fx-data-shared-prod.app.events` {pivot}", tbl)
+    assert set(r.columns) == {"events"}
+    assert set(r.carried("events")) == {"ev"}
+    assert r.uses["ev"].role == "output"
+    assert r.uses["ev"].named
+
+
+def test_pivot_aggregate_over_a_struct_field():
+    # st is read by the aggregate, so it is not a grouping column
+    r = resolve(
+        f"SELECT * FROM (SELECT metrics, metrics.string.c_name AS k FROM {TBL}) "
+        "PIVOT(SUM(metrics.counter.a_count) FOR k IN ('x'))",
+        METRICS,
+    )
+    assert set(r.carried("x")) == {"a.count", "c.name"}
+    assert not any(p.startswith("metrics.") for p in r.columns)
+
+
+def test_each_pivot_of_a_chain_counts_what_it_reads():
+    # sqlglot hangs both pivots on the one FROM item
+    r = resolve(
+        f"SELECT COUNT(*) AS n FROM {FLAT_TBL} UNPIVOT(v FOR m IN (a_count, b_count)) "
+        "PIVOT(SUM(v) FOR c_name IN ('x'))",
+        FLAT,
+    )
+    assert {m: (u.role, u.named) for m, u in r.uses.items()} == {
+        "a.count": ("filter", True),
+        "b.count": ("filter", True),
+        "c.name": ("filter", True),
+    }
+
+
+def test_unnest_alias_beside_a_pivot_names_its_column():
+    r = resolve(
+        f"SELECT * FROM (SELECT a_count, b_count, [1] AS arr FROM {FLAT_TBL}) "
+        "UNPIVOT(v FOR m IN (a_count, b_count)) AS u CROSS JOIN UNNEST(u.arr) AS e",
+        FLAT,
+    )
+    assert "e" in r.out and "" not in r.out
+
+
+def test_unpivot_of_parenthesized_single_columns():
+    r = resolve(f"SELECT * FROM {FLAT_TBL} UNPIVOT((v) FOR m IN ((a_count), (b_count)))", FLAT)
+    assert set(r.carried("v")) == {"a.count", "b.count"}
+
+
+@pytest.mark.parametrize("alias", ["AS u", ""])
+def test_using_join_to_a_pivot_merges_the_join_column(alias):
+    # USING makes c_name one column, and the first source's carries nothing.
+    # selected() lists an aliased pivot under its alias (u), not the table's
+    r = resolve(
+        f"WITH first AS (SELECT 'x' AS c_name FROM {FLAT_TBL}) SELECT * FROM first "
+        f"JOIN {FLAT_TBL} UNPIVOT(v FOR m IN (a_count, b_count)) {alias} USING (c_name)",
+        FLAT,
+    )
+    assert set(r.carried("c_name")) == {"c.name"}
+    assert r.uses["c.name"].role == "output"
+
+
+THREE = [
+    table("app.a", {"id": "client_id", "k": "a.count"}),
+    table("app.b", {"id": "client_id"}),
+    table("app.c", {"id": "c.name", "z": "b.count"}),
+]
+
+
+def test_star_merges_only_the_sources_of_a_using_join():
+    # c joins later, ON its own columns; its id is not the USING column
+    r = resolve(
+        f"SELECT * FROM {APP}.a` JOIN {APP}.b` USING (id) JOIN {APP}.c` ON a.k = c.z", *THREE
+    )
+    assert "c.name" not in r.uses
+    assert set(r.carried("id")) == {"client_id"}
+
+
+def test_using_counts_its_sources_in_from_order():
+    # sqlglot lists the UNNEST after the tables, which put c among the
+    # sources of b's join
+    r = resolve(
+        f"SELECT a.k FROM {APP}.a` CROSS JOIN UNNEST([1]) AS e "
+        f"JOIN {APP}.b` USING (id) JOIN {APP}.c` ON a.k = c.z",
+        *THREE,
+    )
+    assert "c.name" not in r.uses
+    assert r.uses["client_id"].role == "filter"
+
+
+def test_recursive_branch_reads_the_base_branchs_columns():
+    # sqlglot gives a recursive CTE's reference to itself a scope of its own
+    # over the base branch, and lists no sources for it
+    r = resolve(
+        f"WITH RECURSIVE r AS (SELECT a_count AS a, b_count AS b FROM {FLAT_TBL} "
+        "UNION ALL SELECT b AS a, a AS b FROM r) SELECT a FROM r",
+        FLAT,
+    )
+    assert set(r.carried("a")) == {"a.count", "b.count"}
+
+
+JOINED = [
+    table("app.flat_v1", {"a_count": "a.count", "b_count": "b.count"}),
+    table("app.t1", {"c_name": "c.name", "cid": "cid"}),
+    table("app.t2", {"d_on": "d.on", "cid": "cid"}),
+]
+
+
+@pytest.mark.parametrize(
+    "join",
+    [f"({APP}.t1` JOIN {APP}.t2` USING (cid))", f"(({APP}.t1` JOIN {APP}.t2` USING (cid)))"],
+)
+def test_unpivot_beside_a_parenthesized_join_keeps_both(join):
+    # the join's tables are listed one by one, and the UNPIVOT stays an UNPIVOT
+    r = resolve(
+        f"SELECT v, c_name, d_on FROM {APP}.flat_v1` UNPIVOT(v FOR m IN (a_count, b_count)) "
+        f"CROSS JOIN {join}",
+        *JOINED,
+    )
+    assert set(r.carried("v")) == {"a.count", "b.count"}
+    assert set(r.carried("c_name")) == {"c.name"}
+    assert set(r.carried("d_on")) == {"d.on"}
+    assert r.uses["a.count"].role == "output"
+
+
+def test_pivoted_parenthesized_join_keeps_its_tables_and_the_other_pivots():
+    # selected() cannot map a join under a pivot, so it reads that one's tables
+    # as sqlglot lists them
+    r = resolve(
+        f"SELECT p.x, c_name, d_on FROM (SELECT a_count, 'x' AS k FROM {APP}.flat_v1`) "
+        "PIVOT(SUM(a_count) FOR k IN ('x')) AS p "
+        f"CROSS JOIN ({APP}.t1` JOIN {APP}.t2` USING (cid)) UNPIVOT(v FOR m IN (cid))",
+        *JOINED,
+    )
+    assert set(r.carried("x")) == {"a.count"}
+    assert set(r.carried("c_name")) == {"c.name"}
+    assert set(r.carried("d_on")) == {"d.on"}
 
 
 def test_union_lines_up_by_name_then_position():

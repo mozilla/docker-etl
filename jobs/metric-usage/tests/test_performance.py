@@ -4,6 +4,7 @@ takes milliseconds now, so the bound is loose."""
 import time
 
 from harness import resolve, table
+from metric_usage import lineage as L
 
 LIMIT = 5
 
@@ -47,3 +48,41 @@ def test_alias_fall_through_skips_unnests():
     )
     assert took < LIMIT
     assert set(r.carried("id")) == {"client_id"}
+
+
+def test_wide_unpivot_is_linear():
+    # unpivoted() built the value column by copying it for every column, and
+    # every lookup through the UNPIVOT read each column again; the use counter
+    # aggregates unpivot about 3,000. Without the fix 16,000 took 8 seconds.
+    cols = {f"c{i}": f"m{i}" for i in range(16000)}
+    wide = table("app.wide_v1", cols)
+    r, took = timed(
+        "SELECT metric, value, value + 1 AS plus FROM `moz-fx-data-shared-prod.app.wide_v1` "
+        f"UNPIVOT(value FOR metric IN ({', '.join(cols)}))",
+        wide,
+    )
+    assert took < LIMIT
+    assert len(r.carried("value")) == 16000
+
+
+def test_unpivot_shape_is_built_once(monkeypatch):
+    # every reference through the UNPIVOT once built its shape again. Counted
+    # rather than timed: a query large enough to pass LIMIT without the fix
+    # takes seconds with it.
+    calls = []
+    real = L.unpivoted
+
+    def counted(s, pivot):
+        calls.append(pivot)
+        return real(s, pivot)
+
+    monkeypatch.setattr(L, "unpivoted", counted)
+    cols = {f"c{i}": f"m{i}" for i in range(20)}
+    refs = ", ".join(f"MAX(IF(metric = '{c}', value, NULL)) AS x_{c}" for c in cols)
+    r = resolve(
+        f"SELECT {refs} FROM `moz-fx-data-shared-prod.app.wide_v1` "
+        f"UNPIVOT(value FOR metric IN ({', '.join(cols)}))",
+        table("app.wide_v1", cols),
+    )
+    assert len(calls) == 1
+    assert len(r.carried("x_c0")) == 20
