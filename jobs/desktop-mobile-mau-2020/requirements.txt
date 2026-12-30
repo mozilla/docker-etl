@@ -12,5 +12,5 @@ pytest==6.0.2
 pytest-black==0.3.11
 pytest-flake8==1.0.6
 plotly==4.9.0
-pyarrow==1.0.1
+pyarrow==26.0.1
 MarkupSafe==2.0.1
